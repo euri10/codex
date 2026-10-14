@@ -1,9 +1,13 @@
 use anyhow::Result;
 use codex_core::TurnInputRequest;
 use codex_history::InitialHistory;
+use codex_history::ResponseItemEnvelope;
 use codex_history::ResumedHistory;
+use codex_history::RolloutItem;
+use codex_protocol::ResponseItemId;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::mcp::ClientMcpExtensions;
+use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
@@ -23,7 +27,99 @@ use core_test_support::skip_if_no_network;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
 use pretty_assertions::assert_eq;
+use serde_json::json;
 use std::sync::Arc;
+
+#[test_case::test_case(ThreadHistoryMode::Legacy; "legacy")]
+#[test_case::test_case(ThreadHistoryMode::Paginated; "paginated")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_continues_after_interrupted_custom_tool(
+    history_mode: ThreadHistoryMode,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let mut builder = test_codex().with_history_mode(history_mode);
+    let initial = builder.build_with_auto_env(&server).await?;
+    mount_sse_once(
+        &server,
+        sse(vec![
+            ev_assistant_message("seed", "Remembered answer"),
+            ev_completed("seed"),
+        ]),
+    )
+    .await;
+    initial.submit_text_turn("Remember this task").await?;
+    initial.codex.shutdown_and_wait().await?;
+    let mut history = initial
+        .thread_store
+        .load_latest_model_context(LoadThreadHistoryParams {
+            thread_id: initial.session_configured.thread_id,
+            include_archived: true,
+        })
+        .await?;
+
+    // Shape observed after forced teardown in LouiseLM Session
+    // 01a138e0-7439-7cd3-ac3c-d184c477f616, rollout-2026-10-14T07-26-36-*.jsonl:
+    // a completed exec call was persisted, but its output never arrived.
+    // Payload and identifiers are synthetic; no old tool is executed on resume.
+    let call_id = "interrupted-exec";
+    history
+        .items
+        .push(RolloutItem::ResponseItem(ResponseItemEnvelope::new(
+            ResponseItem::CustomToolCall {
+                id: Some(ResponseItemId::with_suffix("ctc", "interrupted")),
+                status: Some("completed".to_string()),
+                call_id: call_id.to_string(),
+                name: "exec".to_string(),
+                namespace: None,
+                input: "/* interrupted */".to_string(),
+                internal_chat_message_metadata_passthrough: None,
+            },
+        )));
+    let resumed = initial
+        .thread_manager
+        .resume_thread_with_history(
+            initial.config.clone(),
+            InitialHistory::Resumed(ResumedHistory {
+                conversation_id: history.thread_id,
+                history: Arc::new(history.items),
+                rollout_path: initial.session_configured.rollout_path.clone(),
+            }),
+            initial.thread_manager.auth_manager(),
+            /*parent_trace*/ None,
+            ClientMcpExtensions::default(),
+        )
+        .await?;
+    let response = mount_sse_once(
+        &server,
+        sse(vec![
+            ev_assistant_message("followup", "Continued"),
+            ev_completed("followup"),
+        ]),
+    )
+    .await;
+    resumed
+        .thread
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Continue".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    wait_for_event(&resumed.thread, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    let request = response.single_request();
+    assert_eq!(
+        request.custom_tool_call_output(call_id)["output"],
+        json!("aborted")
+    );
+    assert!(request.body_contains_text("Remember this task"));
+    assert!(request.body_contains_text("Remembered answer"));
+    assert!(request.body_contains_text("Continue"));
+    resumed.thread.shutdown_and_wait().await?;
+    Ok(())
+}
 
 #[test_case::test_case(None, ThreadHistoryMode::Paginated; "store default")]
 #[test_case::test_case(Some(ThreadHistoryMode::Legacy), ThreadHistoryMode::Legacy; "explicit legacy")]
