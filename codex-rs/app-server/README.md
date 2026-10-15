@@ -7,6 +7,42 @@ as `turn.error.codexErrorInfo = "tooManyDenials"` in notifications and history.
 The default, `"default"`, leaves this error unset. Both modes preserve the warning,
 denial limit, and interrupted status; neither emits a separate `Error` event.
 
+# Restoring saved permissions on client cold resume
+
+Without an explicit permission override, `thread/resume` re-resolves a saved named
+profile against current configuration and managed requirements. If a legacy turn
+cleared the profile name, an exact standard read-only, workspace-write, or full-access
+canonical policy selects the corresponding built-in profile through those same
+constraints. Saved approval policy and reviewer are restored independently.
+
+An unnamed policy that cannot be identified without losing restrictions returns
+JSON-RPC error `-32600` with `data: {"reason":"resume_permissions_unavailable"}`
+before loading the thread. The saved history is not changed and no turn starts.
+Clients may display history with `thread/read`, ask the user to choose permissions,
+then retry `thread/resume` for the same thread with an explicit `permissions` profile
+and, if desired, `approvalPolicy` and `approvalsReviewer`. Do not silently retry
+with a default policy. The successful response reports the effective permissions;
+managed constraints can narrow the requested choice. Removed named profiles and
+managed fallback to a different profile likewise require explicit selection.
+An existing named profile still re-resolves its current definition; saved policy
+snapshots do not override current managed restrictions.
+
+Workspace restoration also checks the saved effective roots against thread-owned
+roots. An explicit `cwd` retargets only the old working directory, not other
+roots. Conflicting root snapshots require an explicit permission choice or
+`runtimeWorkspaceRoots`. Policies outside the exact recognized forms require an
+explicit permission choice; they are not approximated by a broader built-in policy.
+Some invalid combinations fail earlier in configuration loading with its ordinary
+error instead of the recovery reason above. In particular, managed requirements
+that force saved full access with `approvalPolicy: "never"` to read-only reject
+the resume; callers can still explicitly retry with an allowed profile and
+approval policy. No failed resume starts a turn.
+
+This recovery contract applies to client `thread/resume` requests. Automatic daemon
+recovery retains its existing named-profile/current-configuration behavior and
+requires the saved and resumed policies to match before continuing interrupted
+work. Recovering a client-selected mode does not authorize a daemon continuation.
+
 # Model catalog provider requirements
 
 `model/list` and periodic model catalog refreshes check the startup provider against

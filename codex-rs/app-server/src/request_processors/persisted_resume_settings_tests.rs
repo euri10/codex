@@ -96,6 +96,9 @@ fn latest_settings_snapshot_wins() {
         approval_policy: AskForApproval::OnRequest,
         approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
         active_permission_profile: Some(ActivePermissionProfile::new("dev")),
+        permission_profile: PermissionProfile::read_only(),
+        cwd: cwd(),
+        workspace_roots: vec![cwd()],
     };
     let history = vec![
         settings_item(
@@ -119,6 +122,9 @@ fn latest_turn_context_wins_over_earlier_settings_update() {
         approval_policy: AskForApproval::UnlessTrusted,
         approvals_reviewer: Some(ApprovalsReviewer::User),
         active_permission_profile: Some(ActivePermissionProfile::read_only()),
+        permission_profile: PermissionProfile::read_only(),
+        cwd: cwd(),
+        workspace_roots: vec![cwd()],
     };
     let history = vec![
         settings_item(
@@ -160,6 +166,9 @@ fn older_reviewer_is_used_when_latest_turn_context_omits_it() {
             approval_policy: AskForApproval::OnRequest,
             approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
             active_permission_profile: None,
+            permission_profile: PermissionProfile::read_only(),
+            cwd: cwd(),
+            workspace_roots: vec![cwd()],
         })
     );
 }

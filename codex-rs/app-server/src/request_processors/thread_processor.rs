@@ -6,6 +6,7 @@ mod daemon_snapshot;
 
 use super::persisted_resume_settings::PersistedResumeSettings;
 use super::persisted_resume_settings::latest_persisted_resume_settings;
+use super::persisted_resume_settings::resume_permissions_unavailable;
 use super::thread_enrichment::enrich_loaded_threads;
 use super::thread_fork_goal::inherit_thread_goal_snapshot;
 use super::thread_input::can_accept_direct_input;
@@ -30,6 +31,10 @@ use codex_protocol::SanitizedGitUrl;
 use codex_protocol::config_types::MultiAgentMode;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::mcp::ClientMcpExtensions;
+use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS;
+use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_READ_ONLY;
+use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_WORKSPACE;
+use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_thread_store::PersistContext;
 use std::ops::ControlFlow;
@@ -3846,6 +3851,8 @@ impl ThreadRequestProcessor {
         let history_cwd = history_settings
             .map(|settings| settings.cwd.to_path_buf())
             .or_else(|| thread_history.session_cwd());
+        let has_explicit_resume_cwd = cwd.is_some();
+        let has_explicit_workspace_roots = runtime_workspace_roots.is_some();
         let mut runtime_workspace_roots =
             runtime_workspace_roots.map(resolve_runtime_workspace_roots);
         if runtime_workspace_roots.is_none() {
@@ -3922,13 +3929,33 @@ impl ThreadRequestProcessor {
         }
         let has_explicit_model_resume_override =
             has_model_resume_override(request_overrides.as_ref(), &typesafe_overrides);
+        // Client Resume may recover a saved unnamed preset. Daemon recovery keeps
+        // its existing current-config comparison before automatically continuing work.
+        let is_client_resume = matches!(target, ThreadResumeTarget::Client(_));
+        let restore_approval_policy = typesafe_overrides.approval_policy.is_none();
+        let restore_approvals_reviewer = typesafe_overrides.approvals_reviewer.is_none()
+            && !request_overrides
+                .as_ref()
+                .is_some_and(|overrides| overrides.contains_key("approvals_reviewer"));
         let persisted_metadata = self
             .load_and_apply_persisted_resume_metadata(
                 &thread_history,
                 &mut request_overrides,
                 &mut typesafe_overrides,
+                target,
             )
-            .await;
+            .await?;
+
+        let restored_permission_profile_id = typesafe_overrides
+            .persisted_permission_profile_id
+            .clone()
+            .filter(|_| is_client_resume);
+        let restored_approval_policy = typesafe_overrides
+            .approval_policy
+            .filter(|_| is_client_resume && restore_approval_policy);
+        let restored_approvals_reviewer = typesafe_overrides
+            .approvals_reviewer
+            .filter(|_| is_client_resume && restore_approvals_reviewer);
 
         let clear_reasoning_effort = !has_explicit_model_resume_override
             && persisted_metadata
@@ -3945,6 +3972,16 @@ impl ThreadRequestProcessor {
                 InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => None,
             },
         };
+        let restored_workspace = config_state
+            .persisted_settings
+            .as_ref()
+            .filter(|settings| {
+                !has_explicit_workspace_roots
+                    && settings.active_permission_profile.is_none()
+                    && restored_permission_profile_id.as_deref()
+                        == Some(BUILT_IN_PERMISSION_PROFILE_WORKSPACE)
+            })
+            .map(|settings| (settings.cwd.clone(), settings.workspace_roots.clone()));
         let mut config = match prepared_config.take() {
             Some(prepared) if prepared.state == config_state => prepared.config,
             _ => {
@@ -3965,6 +4002,41 @@ impl ThreadRequestProcessor {
         };
         if clear_reasoning_effort {
             config.model_reasoning_effort = None;
+        }
+        if let Some(profile_id) = restored_permission_profile_id
+            && config
+                .permissions
+                .active_permission_profile()
+                .as_ref()
+                .map(|profile| &profile.id)
+                != Some(&profile_id)
+        {
+            // A removed profile or managed fallback is not restoration. Let the client
+            // ask for an explicit choice before any thread is loaded with that policy.
+            return Err(resume_permissions_unavailable());
+        }
+        if restored_approval_policy
+            .is_some_and(|policy| config.permissions.approval_policy.value() != policy)
+            || restored_approvals_reviewer
+                .is_some_and(|reviewer| config.approvals_reviewer != reviewer)
+        {
+            return Err(resume_permissions_unavailable());
+        }
+        if let Some((saved_cwd, saved_roots)) = restored_workspace {
+            // Retarget only the saved cwd. A different cwd does not authorize other
+            // roots from an older owned snapshot that the effective policy no longer grants.
+            let expected_roots = path_utils::replace_path_and_deduplicate(
+                saved_roots,
+                saved_cwd.as_path(),
+                if has_explicit_resume_cwd {
+                    config.cwd.clone()
+                } else {
+                    saved_cwd.clone()
+                },
+            );
+            if config.permissions.user_visible_workspace_roots() != expected_roots.as_slice() {
+                return Err(resume_permissions_unavailable());
+            }
         }
 
         let response_history = thread_history.clone();
@@ -4233,9 +4305,10 @@ impl ThreadRequestProcessor {
         thread_history: &InitialHistory,
         request_overrides: &mut Option<HashMap<String, serde_json::Value>>,
         typesafe_overrides: &mut ConfigOverrides,
-    ) -> Option<ThreadMetadata> {
+        target: &ThreadResumeTarget,
+    ) -> Result<Option<ThreadMetadata>, JSONRPCErrorError> {
         let InitialHistory::Resumed(resumed_history) = thread_history else {
-            return None;
+            return Ok(None);
         };
         if let Some(persisted_settings) = latest_persisted_resume_settings(&resumed_history.history)
         {
@@ -4250,19 +4323,56 @@ impl ThreadRequestProcessor {
                 typesafe_overrides.approvals_reviewer = persisted_settings.approvals_reviewer;
             }
             if !has_permission_override(request_overrides.as_ref(), typesafe_overrides) {
-                typesafe_overrides.persisted_permission_profile_id = persisted_settings
-                    .active_permission_profile
-                    .map(|profile| profile.id);
+                let profile_id = if let Some(profile) = persisted_settings.active_permission_profile
+                {
+                    Some(profile.id)
+                } else if matches!(target, ThreadResumeTarget::Client(_)) {
+                    // Match the complete canonical policy, not its lossy legacy projection.
+                    // Legacy workspace turns also materialize the standard metadata carveouts.
+                    let policy = persisted_settings.permission_profile;
+                    let profile_id = if policy == PermissionProfile::Disabled {
+                        BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS
+                    } else if policy == PermissionProfile::read_only() {
+                        BUILT_IN_PERMISSION_PROFILE_READ_ONLY
+                    } else {
+                        let workspace_presets = [
+                            PermissionProfile::workspace_write(),
+                            PermissionProfile::from_legacy_sandbox_policy_for_cwd(
+                                &codex_protocol::protocol::SandboxPolicy::new_workspace_write_policy(),
+                                persisted_settings.cwd.as_path(),
+                            ),
+                        ];
+                        if workspace_presets.into_iter().any(|preset| {
+                            policy == preset
+                                || policy
+                                    == preset.materialize_project_roots_with_workspace_roots(
+                                        &persisted_settings.workspace_roots,
+                                    )
+                        }) {
+                            BUILT_IN_PERMISSION_PROFILE_WORKSPACE
+                        } else {
+                            return Err(resume_permissions_unavailable());
+                        }
+                    };
+                    Some(profile_id.to_string())
+                } else {
+                    None
+                };
+                typesafe_overrides.persisted_permission_profile_id = profile_id;
             }
         }
-        let state_db_ctx = self.state_db.clone()?;
-        let persisted_metadata = state_db_ctx
-            .get_thread(resumed_history.conversation_id)
-            .await
-            .ok()
-            .flatten()?;
-        merge_persisted_resume_metadata(request_overrides, typesafe_overrides, &persisted_metadata);
-        Some(persisted_metadata)
+        let persisted_metadata = match self.state_db.as_ref() {
+            Some(state_db) => state_db
+                .get_thread(resumed_history.conversation_id)
+                .await
+                .ok()
+                .flatten(),
+            None => None,
+        };
+        if let Some(metadata) = persisted_metadata.as_ref() {
+            merge_persisted_resume_metadata(request_overrides, typesafe_overrides, metadata);
+        }
+        Ok(persisted_metadata)
     }
 
     #[tracing::instrument(level = "trace", skip_all)]
@@ -5036,6 +5146,11 @@ impl ThreadRequestProcessor {
                     approval_policy: snapshot.approval_policy,
                     approvals_reviewer: Some(snapshot.approvals_reviewer),
                     active_permission_profile: snapshot.active_permission_profile,
+                    permission_profile: snapshot.permission_profile,
+                    workspace_roots: snapshot
+                        .runtime_workspace_roots
+                        .unwrap_or_else(|| vec![snapshot.cwd.clone()]),
+                    cwd: snapshot.cwd,
                 })
             } else {
                 None

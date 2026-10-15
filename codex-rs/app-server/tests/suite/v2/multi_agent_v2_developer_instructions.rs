@@ -2,6 +2,7 @@ use anyhow::Result;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
 use app_test_support::write_models_cache;
+use codex_app_server_protocol::ActivePermissionProfile;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::JSONRPCMessage;
 use codex_app_server_protocol::JSONRPCNotification;
@@ -863,7 +864,9 @@ features.shell_tool = false
     assert!(loaded.data.contains(&thread_id));
     assert!(!loaded.data.contains(&child_thread_id));
 
-    let expected = baseline;
+    let mut expected = baseline;
+    // Cold resume now identifies an unnamed exact read-only policy as its builtin.
+    expected.active_permission_profile = Some(ActivePermissionProfile::read_only());
     if history_mode == ThreadHistoryMode::Paginated {
         let state_db = StateRuntime::init(
             codex_state::SqliteConfig::new_for_testing(codex_home.path().abs()),

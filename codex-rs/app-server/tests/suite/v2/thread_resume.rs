@@ -1654,7 +1654,7 @@ async fn cold_resume_reresolves_persisted_active_permission_profile() -> Result<
 }
 
 #[tokio::test]
-async fn cold_resume_with_removed_permission_profile_uses_configured_default() -> Result<()> {
+async fn cold_resume_with_removed_permission_profile_requires_explicit_selection() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     for history_mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
         let codex_home = TempDir::new()?;
@@ -1680,7 +1680,24 @@ async fn cold_resume_with_removed_permission_profile_uses_configured_default() -
             .await?;
         let resume_id = mcp
             .send_thread_resume_request(ThreadResumeParams {
+                thread_id: thread_id.clone(),
+                ..Default::default()
+            })
+            .await?;
+        let error: JSONRPCError = timeout(
+            DEFAULT_READ_TIMEOUT,
+            mcp.read_stream_until_error_message(RequestId::Integer(resume_id)),
+        )
+        .await??;
+        assert_eq!(error.error.code, -32600);
+        assert_eq!(
+            error.error.data,
+            Some(json!({"reason": "resume_permissions_unavailable"}))
+        );
+        let resume_id = mcp
+            .send_thread_resume_request(ThreadResumeParams {
                 thread_id,
+                permissions: Some(BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS.to_string()),
                 ..Default::default()
             })
             .await?;
@@ -1761,67 +1778,529 @@ async fn cold_resume_permission_overrides_win_over_persisted_profile() -> Result
 }
 
 #[tokio::test]
-async fn cold_resume_without_active_permission_profile_uses_current_config() -> Result<()> {
+async fn cold_resume_without_active_permission_profile_restores_builtin_policy() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
-    let codex_home = TempDir::new()?;
-    mock_responses_config(&server.uri()).write(codex_home.path())?;
-    let thread_id = {
+    // Ordinary ACP turns send legacy policies, which intentionally clear profile identity.
+    for (saved_policy, approval_policy, approvals_reviewer, profile_id) in [
+        (
+            codex_protocol::protocol::SandboxPolicy::new_read_only_policy(),
+            AskForApproval::OnRequest,
+            ApprovalsReviewer::User,
+            BUILT_IN_PERMISSION_PROFILE_READ_ONLY,
+        ),
+        (
+            codex_protocol::protocol::SandboxPolicy::new_workspace_write_policy(),
+            AskForApproval::OnRequest,
+            ApprovalsReviewer::User,
+            BUILT_IN_PERMISSION_PROFILE_WORKSPACE,
+        ),
+        (
+            codex_protocol::protocol::SandboxPolicy::new_workspace_write_policy(),
+            AskForApproval::OnRequest,
+            ApprovalsReviewer::AutoReview,
+            BUILT_IN_PERMISSION_PROFILE_WORKSPACE,
+        ),
+        (
+            codex_protocol::protocol::SandboxPolicy::DangerFullAccess,
+            AskForApproval::Never,
+            ApprovalsReviewer::User,
+            BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS,
+        ),
+    ] {
+        let saved_policy = AppSandboxPolicy::from(saved_policy);
+        let codex_home = TempDir::new()?;
+        mock_responses_config(&server.uri()).write(codex_home.path())?;
+        let (thread_id, saved_workspace_roots) = {
+            let mut mcp = TestAppServer::builder()
+                .with_codex_home(codex_home.path())
+                .without_managed_config()
+                .build_initialized()
+                .await?;
+            let workspace_cwd = mcp.auto_env_params()?.cwd.to_string();
+            let ThreadStartResponse { thread, .. } = mcp
+                .start_thread(ThreadStartParams {
+                    model: Some("mock-model".to_string()),
+                    cwd: Some(workspace_cwd),
+                    ..Default::default()
+                })
+                .await?;
+            timeout(
+                DEFAULT_READ_TIMEOUT,
+                mcp.start_turn_and_wait_for_completion(TurnStartParams {
+                    thread_id: thread.id.clone(),
+                    input: vec![UserInput::Text {
+                        text: "persist selected permissions".to_string(),
+                        text_elements: Vec::new(),
+                    }],
+                    sandbox_policy: Some(saved_policy.clone()),
+                    approval_policy: Some(approval_policy),
+                    approvals_reviewer: Some(approvals_reviewer),
+                    ..Default::default()
+                }),
+            )
+            .await??;
+            let (items, _, _) =
+                RolloutRecorder::load_rollout_items(thread.path.as_ref().expect("rollout path"))
+                    .await?;
+            let saved_context = items
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    RolloutItem::TurnContext(context) => Some(context),
+                    _ => None,
+                })
+                .expect("persisted turn context");
+            assert_eq!(saved_context.active_permission_profile, None);
+            assert_eq!(
+                AppSandboxPolicy::from(saved_context.sandbox_policy.clone()),
+                saved_policy
+            );
+            (
+                thread.id,
+                saved_context
+                    .workspace_roots
+                    .clone()
+                    .expect("saved workspace roots"),
+            )
+        };
+
+        MockResponsesConfig::new(&server.uri())
+            .with_root_config(&format!(
+                "default_permissions = \"{BUILT_IN_PERMISSION_PROFILE_WORKSPACE}\""
+            ))
+            .write(codex_home.path())?;
         let mut mcp = TestAppServer::builder()
             .with_codex_home(codex_home.path())
             .without_managed_config()
             .build_initialized()
             .await?;
-        let ThreadStartResponse { thread, .. } = mcp
-            .start_thread(ThreadStartParams {
-                model: Some("mock-model".to_string()),
+        let resume_id = mcp
+            .send_thread_resume_request(ThreadResumeParams {
+                thread_id,
                 ..Default::default()
             })
             .await?;
-        timeout(
-            DEFAULT_READ_TIMEOUT,
-            mcp.start_turn_and_wait_for_completion(TurnStartParams {
-                thread_id: thread.id.clone(),
-                input: vec![UserInput::Text {
-                    text: "persist full access".to_string(),
-                    text_elements: Vec::new(),
-                }],
-                sandbox_policy: Some(AppSandboxPolicy::DangerFullAccess),
+        let ThreadResumeResponse {
+            sandbox,
+            active_permission_profile,
+            approval_policy: resumed_approval_policy,
+            approvals_reviewer: resumed_approvals_reviewer,
+            runtime_workspace_roots,
+            ..
+        } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
+
+        assert_eq!(sandbox, saved_policy);
+        assert_eq!(resumed_approval_policy, approval_policy);
+        assert_eq!(resumed_approvals_reviewer, approvals_reviewer);
+        assert_eq!(runtime_workspace_roots, saved_workspace_roots);
+        assert_eq!(
+            active_permission_profile,
+            Some(ActivePermissionProfile::new(profile_id))
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_resume_unknown_unnamed_policy_requires_explicit_selection() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    // The read-only legacy projection cannot represent the narrower canonical read allowlist.
+    for permission_profile in [
+        PermissionProfile::default(),
+        PermissionProfile::workspace_write_with(
+            &[],
+            codex_protocol::protocol::NetworkSandboxPolicy::Restricted,
+            /*exclude_tmpdir_env_var*/ true,
+            /*exclude_slash_tmp*/ true,
+        ),
+    ] {
+        let codex_home = TempDir::new()?;
+        let fixture = setup_rollout_fixture(codex_home.path(), &server.uri()).await?;
+        let sandbox_policy = permission_profile.to_legacy_sandbox_policy(codex_home.path())?;
+        let context = serde_json::from_value(json!({
+            "cwd": codex_home.path(),
+            "approval_policy": "on-request",
+            "approvals_reviewer": "user",
+            "sandbox_policy": sandbox_policy,
+            "permission_profile": permission_profile,
+            "model": "gpt-5.4",
+            "effort": "high",
+            "summary": "auto",
+        }))?;
+        append_rollout_item_to_path(
+            &fixture.rollout_file_path,
+            &RolloutItem::TurnContext(context),
+        )
+        .await?;
+        let saved = std::fs::read(&fixture.rollout_file_path)?;
+        let mut mcp = TestAppServer::builder()
+            .with_codex_home(codex_home.path())
+            .without_managed_config()
+            .build_initialized()
+            .await?;
+        let resume_id = mcp
+            .send_thread_resume_request(ThreadResumeParams {
+                thread_id: fixture.conversation_id.clone(),
                 ..Default::default()
-            }),
+            })
+            .await?;
+        let error: JSONRPCError = timeout(
+            DEFAULT_READ_TIMEOUT,
+            mcp.read_stream_until_error_message(RequestId::Integer(resume_id)),
         )
         .await??;
-        thread.id
-    };
+        assert_eq!(error.error.code, -32600);
+        assert_eq!(
+            error.error.data,
+            Some(json!({"reason": "resume_permissions_unavailable"}))
+        );
+        let loaded: ThreadLoadedListResponse = mcp
+            .request(|request_id| ClientRequest::ThreadLoadedList {
+                request_id,
+                params: ThreadLoadedListParams::default(),
+            })
+            .await?;
+        assert_eq!(loaded.data, Vec::<String>::new());
+        assert_eq!(std::fs::read(&fixture.rollout_file_path)?, saved);
+        assert!(server.received_requests().await.unwrap().is_empty());
 
-    MockResponsesConfig::new(&server.uri())
-        .with_root_config(&format!(
-            "default_permissions = \"{BUILT_IN_PERMISSION_PROFILE_WORKSPACE}\""
-        ))
-        .write(codex_home.path())?;
+        let resume_id = mcp
+            .send_thread_resume_request(ThreadResumeParams {
+                thread_id: fixture.conversation_id.clone(),
+                permissions: Some(BUILT_IN_PERMISSION_PROFILE_READ_ONLY.to_string()),
+                approval_policy: Some(AskForApproval::OnRequest),
+                approvals_reviewer: Some(ApprovalsReviewer::User),
+                ..Default::default()
+            })
+            .await?;
+        let response: ThreadResumeResponse =
+            timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
+        assert_eq!(response.thread.id, fixture.conversation_id);
+        assert_eq!(response.thread.turns.len(), 1);
+        assert_eq!(response.model, "gpt-5.4");
+        assert_eq!(
+            response.sandbox,
+            AppSandboxPolicy::ReadOnly {
+                network_access: false
+            }
+        );
+        assert_eq!(
+            response.active_permission_profile,
+            Some(ActivePermissionProfile::read_only())
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_resume_inferred_profile_obeys_managed_requirements() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    for (
+        requirements,
+        permission_profile,
+        approval_policy,
+        reviewer,
+        explicit_approval,
+        explicit_reviewer,
+        typed_recovery,
+    ) in [
+        (
+            "default_permissions = ':read-only'\n[allowed_permission_profiles]\n':read-only' = true\n",
+            PermissionProfile::Disabled,
+            "on-request",
+            "user",
+            None,
+            None,
+            true,
+        ),
+        (
+            "allowed_sandbox_modes = ['read-only']\n",
+            PermissionProfile::Disabled,
+            "on-request",
+            "user",
+            None,
+            None,
+            true,
+        ),
+        (
+            "allowed_approval_policies = ['on-request']\n",
+            PermissionProfile::read_only(),
+            "untrusted",
+            "user",
+            Some(AskForApproval::OnRequest),
+            None,
+            true,
+        ),
+        (
+            "allowed_approvals_reviewers = ['user']\n",
+            PermissionProfile::read_only(),
+            "on-request",
+            "auto_review",
+            None,
+            Some(ApprovalsReviewer::User),
+            true,
+        ),
+        (
+            // Core rejects this combination before returning a constrained config.
+            // It stays a safe generic refusal until core exposes a typed cause.
+            "allowed_sandbox_modes = ['read-only']\n",
+            PermissionProfile::Disabled,
+            "never",
+            "user",
+            Some(AskForApproval::OnRequest),
+            None,
+            false,
+        ),
+    ] {
+        let codex_home = TempDir::new()?;
+        let fixture = setup_rollout_fixture(codex_home.path(), &server.uri()).await?;
+        let sandbox_policy = permission_profile.to_legacy_sandbox_policy(codex_home.path())?;
+        let context = serde_json::from_value(json!({
+            "cwd": codex_home.path(),
+            "approval_policy": approval_policy,
+            "approvals_reviewer": reviewer,
+            "sandbox_policy": sandbox_policy,
+            "permission_profile": permission_profile,
+            "model": "gpt-5.4",
+            "summary": "auto",
+        }))?;
+        append_rollout_item_to_path(
+            &fixture.rollout_file_path,
+            &RolloutItem::TurnContext(context),
+        )
+        .await?;
+        std::fs::write(codex_home.path().join("requirements.toml"), requirements)?;
+        let mut mcp = TestAppServer::builder()
+            .with_codex_home(codex_home.path())
+            .build_initialized()
+            .await?;
+        let resume_id = mcp
+            .send_thread_resume_request(ThreadResumeParams {
+                thread_id: fixture.conversation_id.clone(),
+                ..Default::default()
+            })
+            .await?;
+        let error: JSONRPCError = timeout(
+            DEFAULT_READ_TIMEOUT,
+            mcp.read_stream_until_error_message(RequestId::Integer(resume_id)),
+        )
+        .await??;
+        assert_eq!(error.error.code, -32600);
+        if typed_recovery {
+            assert_eq!(
+                error.error.data,
+                Some(json!({"reason": "resume_permissions_unavailable"}))
+            );
+        } else {
+            assert_eq!(error.error.data, None);
+            assert!(
+                error
+                    .error
+                    .message
+                    .starts_with("failed to load configuration:")
+            );
+        }
+        let loaded: ThreadLoadedListResponse = mcp
+            .request(|request_id| ClientRequest::ThreadLoadedList {
+                request_id,
+                params: ThreadLoadedListParams::default(),
+            })
+            .await?;
+        assert_eq!(loaded.data, Vec::<String>::new());
+        let resume_id = mcp
+            .send_thread_resume_request(ThreadResumeParams {
+                thread_id: fixture.conversation_id,
+                permissions: Some(BUILT_IN_PERMISSION_PROFILE_READ_ONLY.to_string()),
+                approval_policy: explicit_approval,
+                approvals_reviewer: explicit_reviewer,
+                ..Default::default()
+            })
+            .await?;
+        let response: ThreadResumeResponse =
+            timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
+        assert_eq!(
+            response.sandbox,
+            AppSandboxPolicy::ReadOnly {
+                network_access: false
+            }
+        );
+        assert_eq!(response.approval_policy, AskForApproval::OnRequest);
+        assert_eq!(response.approvals_reviewer, ApprovalsReviewer::User);
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_resume_inferred_workspace_cannot_discard_unowned_roots() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    let extra = TempDir::new()?;
+    let fixture = setup_rollout_fixture(codex_home.path(), &server.uri()).await?;
+    let roots = vec![codex_home.path().abs(), extra.path().abs()];
+    let profile =
+        PermissionProfile::workspace_write().materialize_project_roots_with_workspace_roots(&roots);
+    let context = serde_json::from_value(json!({
+        "cwd": codex_home.path(),
+        "workspace_roots": roots,
+        "approval_policy": "on-request",
+        "sandbox_policy": profile.to_legacy_sandbox_policy(codex_home.path())?,
+        "permission_profile": profile,
+        "model": "gpt-5.4",
+        "summary": "auto",
+    }))?;
+    append_rollout_item_to_path(
+        &fixture.rollout_file_path,
+        &RolloutItem::TurnContext(context),
+    )
+    .await?;
+    let saved = std::fs::read(&fixture.rollout_file_path)?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .without_managed_config()
         .build_initialized()
         .await?;
-    let resume_id = mcp
-        .send_thread_resume_request(ThreadResumeParams {
-            thread_id,
-            ..Default::default()
+    // ACP supplies cwd even for ordinary Resume. Repeating it must not authorize root loss.
+    for cwd in [None, Some(codex_home.path().to_string_lossy().into_owned())] {
+        let resume_id = mcp
+            .send_thread_resume_request(ThreadResumeParams {
+                thread_id: fixture.conversation_id.clone(),
+                cwd,
+                ..Default::default()
+            })
+            .await?;
+        let error: JSONRPCError = timeout(
+            DEFAULT_READ_TIMEOUT,
+            mcp.read_stream_until_error_message(RequestId::Integer(resume_id)),
+        )
+        .await??;
+        assert_eq!(error.error.code, -32600);
+        assert_eq!(
+            error.error.data,
+            Some(json!({"reason": "resume_permissions_unavailable"}))
+        );
+    }
+    assert_eq!(std::fs::read(&fixture.rollout_file_path)?, saved);
+    let response: ThreadResumeResponse = mcp
+        .request(|request_id| ClientRequest::ThreadResume {
+            request_id,
+            params: ThreadResumeParams {
+                thread_id: fixture.conversation_id,
+                cwd: Some(codex_home.path().to_string_lossy().into_owned()),
+                runtime_workspace_roots: Some(roots.clone()),
+                ..Default::default()
+            },
         })
         .await?;
-    let ThreadResumeResponse {
-        sandbox,
-        active_permission_profile,
-        ..
-    } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
-
-    assert!(matches!(sandbox, AppSandboxPolicy::WorkspaceWrite { .. }));
+    assert_eq!(response.runtime_workspace_roots, roots);
     assert_eq!(
-        active_permission_profile,
+        response.active_permission_profile,
         Some(ActivePermissionProfile::new(
             BUILT_IN_PERMISSION_PROFILE_WORKSPACE
         ))
     );
+    assert!(server.received_requests().await.unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_resume_inferred_workspace_retargets_only_saved_cwd() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    for conflicting_owned_root in [true, false] {
+        let codex_home = TempDir::new()?;
+        let extra = TempDir::new()?;
+        let resumed_cwd = TempDir::new()?;
+        let fixture = setup_rollout_fixture(codex_home.path(), &server.uri()).await?;
+        let saved_roots = vec![codex_home.path().abs()];
+        let owned_roots = if conflicting_owned_root {
+            vec![codex_home.path().abs(), extra.path().abs()]
+        } else {
+            saved_roots.clone()
+        };
+        let owned: ThreadSettingsAppliedEvent = serde_json::from_value(json!({
+            "thread_id": fixture.conversation_id,
+            "thread_settings": {
+                "model": "gpt-5.4",
+                "model_provider_id": "mock_provider",
+                "cwd": codex_home.path(),
+                "runtime_workspace_roots": owned_roots,
+                "approval_policy": "on-request",
+                "approvals_reviewer": "user",
+                "permission_profile": PermissionProfile::workspace_write(),
+                "collaboration_mode": { "mode": "default", "settings": { "model": "gpt-5.4" } },
+            },
+        }))?;
+        append_rollout_item_to_path(
+            &fixture.rollout_file_path,
+            &RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(owned)),
+        )
+        .await?;
+        let profile = PermissionProfile::workspace_write()
+            .materialize_project_roots_with_workspace_roots(&saved_roots);
+        let context = serde_json::from_value(json!({
+            "cwd": codex_home.path(),
+            "workspace_roots": saved_roots,
+            "approval_policy": "on-request",
+            "sandbox_policy": profile.to_legacy_sandbox_policy(codex_home.path())?,
+            "permission_profile": profile,
+            "model": "gpt-5.4",
+            "summary": "auto",
+        }))?;
+        append_rollout_item_to_path(
+            &fixture.rollout_file_path,
+            &RolloutItem::TurnContext(context),
+        )
+        .await?;
+        let saved = std::fs::read(&fixture.rollout_file_path)?;
+        let mut mcp = TestAppServer::builder()
+            .with_codex_home(codex_home.path())
+            .without_managed_config()
+            .build_initialized()
+            .await?;
+        let resume_id = mcp
+            .send_thread_resume_request(ThreadResumeParams {
+                thread_id: fixture.conversation_id.clone(),
+                cwd: Some(resumed_cwd.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            })
+            .await?;
+        if conflicting_owned_root {
+            let error: JSONRPCError = timeout(
+                DEFAULT_READ_TIMEOUT,
+                mcp.read_stream_until_error_message(RequestId::Integer(resume_id)),
+            )
+            .await??;
+            assert_eq!(error.error.code, -32600);
+            assert_eq!(
+                error.error.data,
+                Some(json!({"reason": "resume_permissions_unavailable"}))
+            );
+            assert_eq!(std::fs::read(&fixture.rollout_file_path)?, saved);
+            let loaded: ThreadLoadedListResponse = mcp
+                .request(|request_id| ClientRequest::ThreadLoadedList {
+                    request_id,
+                    params: ThreadLoadedListParams::default(),
+                })
+                .await?;
+            assert_eq!(loaded.data, Vec::<String>::new());
+        } else {
+            let response: ThreadResumeResponse =
+                timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
+            assert_eq!(response.cwd, resumed_cwd.path().abs());
+            assert_eq!(
+                response.runtime_workspace_roots,
+                vec![resumed_cwd.path().abs()]
+            );
+            assert_eq!(
+                response.active_permission_profile,
+                Some(ActivePermissionProfile::new(
+                    BUILT_IN_PERMISSION_PROFILE_WORKSPACE
+                ))
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
     Ok(())
 }
 
