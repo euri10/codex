@@ -37,6 +37,9 @@ max-threads = 1
 [test-groups.app_server_integration_local]
 max-threads = 4
 
+[test-groups.login_callback_port]
+max-threads = 1
+
 [test-groups.core_apply_patch_cli_integration]
 max-threads = 1
 
@@ -65,10 +68,21 @@ filter = 'package(codex-app-server-protocol) & (test(typescript_schema_fixtures_
 test-group = 'app_server_protocol_codegen'
 
 [[profile.default.overrides]]
+# serial(login_port) only coordinates threads within one test process. These
+# fixtures share the registered callback ports across nextest processes/crates.
+filter = 'test(login_account_chatgpt_) | test(set_auth_token_cancels_active_chatgpt_login) | test(browser_login_bootstraps_through_system_proxy) | test(config_requirements_login) | test(falls_back_to_registered_fallback_port_when_default_port_is_in_use)'
+test-group = 'login_callback_port'
+
+[[profile.default.overrides]]
 # These integration tests spawn a fresh app-server subprocess per case.
 # Keep the library unit tests parallel.
 filter = 'package(codex-app-server) & kind(test)'
 test-group = 'app_server_integration'
+
+[[profile.local.overrides]]
+# Keep this ahead of the general local app-server override.
+filter = 'test(login_account_chatgpt_) | test(set_auth_token_cancels_active_chatgpt_login) | test(browser_login_bootstraps_through_system_proxy) | test(config_requirements_login) | test(falls_back_to_registered_fallback_port_when_default_port_is_in_use)'
+test-group = 'login_callback_port'
 
 [[profile.local.overrides]]
 # Use up to four app-server subprocesses locally. The global nextest pool still

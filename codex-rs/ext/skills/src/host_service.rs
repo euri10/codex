@@ -31,7 +31,7 @@ use codex_skills::install_system_skills;
 
 use crate::HostSkillsSnapshot;
 use crate::SkillLoadOutcome;
-use crate::host_roots::resolve_skill_roots;
+use crate::host_roots::resolve_skill_roots_with_home_dir;
 use crate::loader::HostSkillRoot;
 use crate::loader::HostSkillRootSnapshot;
 use crate::loader::MAX_CONCURRENT_ROOT_SCANS;
@@ -83,6 +83,7 @@ impl HostSkillsLoadInput {
 pub struct HostSkillsService {
     codex_home: AbsolutePathBuf,
     restriction_product: Option<Product>,
+    user_home_override: RwLock<Option<AbsolutePathBuf>>,
     extra_roots: RwLock<Vec<AbsolutePathBuf>>,
     cache_by_cwd: RwLock<HashMap<AbsolutePathBuf, HostSkillsSnapshot>>,
     cache_by_config: RwLock<VecDeque<ConfigSkillsCacheEntry>>,
@@ -130,6 +131,7 @@ impl HostSkillsService {
         let service = Self {
             codex_home,
             restriction_product,
+            user_home_override: RwLock::new(None),
             extra_roots: RwLock::new(Vec::new()),
             cache_by_cwd: RwLock::new(HashMap::new()),
             cache_by_config: RwLock::new(VecDeque::new()),
@@ -159,6 +161,16 @@ impl HostSkillsService {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *roots = extra_roots;
         }
+        self.clear_cache();
+    }
+
+    /// Isolates user-home discovery in integration fixtures without changing the environment.
+    /// Call only while no skill loads or requests are in flight.
+    pub fn set_user_home_for_tests(&self, user_home: AbsolutePathBuf) {
+        *self
+            .user_home_override
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(user_home);
         self.clear_cache();
     }
 
@@ -223,10 +235,12 @@ impl HostSkillsService {
         if bundled_skills_enabled {
             self.ensure_system_skills_installed();
         }
-        let mut roots = resolve_skill_roots(
+        let user_home = self.user_home();
+        let mut roots = resolve_skill_roots_with_home_dir(
             fs,
             &input.config_layer_stack,
             &input.cwd,
+            user_home.as_ref(),
             input.effective_skill_roots.clone(),
             self.extra_roots(),
         )
@@ -257,10 +271,12 @@ impl HostSkillsService {
             return snapshot;
         }
 
-        let mut roots = resolve_skill_roots(
+        let user_home = self.user_home();
+        let mut roots = resolve_skill_roots_with_home_dir(
             fs.clone(),
             &input.config_layer_stack,
             &input.cwd,
+            user_home.as_ref(),
             input.effective_skill_roots.clone(),
             self.extra_roots(),
         )
@@ -407,6 +423,17 @@ impl HostSkillsService {
             Ok(roots) => roots.clone(),
             Err(err) => err.into_inner().clone(),
         }
+    }
+
+    fn user_home(&self) -> Option<AbsolutePathBuf> {
+        let user_home = self
+            .user_home_override
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        user_home.or_else(|| {
+            dirs::home_dir().and_then(|path| AbsolutePathBuf::from_absolute_path_checked(path).ok())
+        })
     }
 
     fn ensure_system_skills_installed(&self) {

@@ -827,6 +827,11 @@ impl TestCodexBuilder {
                 /*attestation_provider*/ None,
                 /*external_time_provider*/ self.external_time_provider.clone(),
             );
+            // A private CODEX_HOME alone does not isolate ~/.agents/skills.
+            // Keep discovery in this fixture's home across user-config reloads.
+            thread_manager
+                .skills_service()
+                .set_user_home_for_tests(config.codex_home.clone());
             let thread_manager = match self.thread_manager_configurer.take() {
                 Some(configure) => configure(thread_manager),
                 None => thread_manager,

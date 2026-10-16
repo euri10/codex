@@ -874,6 +874,56 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use pretty_assertions::assert_eq;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn private_socket_dir() -> tempfile::TempDir {
+        match tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(/*mode*/ 0o700))
+            .tempdir()
+        {
+            Ok(directory) => directory,
+            Err(error) => panic!("create private socket directory failed: {error}"),
+        }
+    }
+
+    fn accept_test_client(
+        listener: &std::os::unix::net::UnixListener,
+        deadline: Instant,
+    ) -> std::io::Result<UnixDeadlineStream> {
+        use std::os::fd::AsRawFd;
+
+        listener.set_nonblocking(/*nonblocking*/ true)?;
+        wait_for_fd_ready(listener.as_raw_fd(), libc::POLLIN, deadline)?;
+        let (stream, _) = listener.accept()?;
+        stream.set_nonblocking(/*nonblocking*/ true)?;
+        Ok(UnixDeadlineStream::new(stream, deadline))
+    }
+
+    #[test]
+    fn socket_fixture_directory_is_private() {
+        let directory = private_socket_dir();
+        let mode = std::fs::metadata(directory.path())
+            .expect("socket directory metadata")
+            .permissions()
+            .mode();
+
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn socket_fixture_accept_times_out_without_client() {
+        let directory = private_socket_dir();
+        let listener = std::os::unix::net::UnixListener::bind(directory.path().join("ipc.sock"))
+            .expect("bind socket");
+        let start = Instant::now();
+        let error = accept_test_client(&listener, start + Duration::from_millis(/*millis*/ 50))
+            .err()
+            .expect("missing client should time out");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < Duration::from_secs(/*secs*/ 2));
+    }
 
     #[cfg(unix)]
     fn test_deadline() -> Instant {
@@ -922,8 +972,9 @@ mod tests {
         active_selection_content: &'static str,
     ) -> std::thread::JoinHandle<()> {
         std::thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                panic!("accept failed");
+            let mut stream = match accept_test_client(&listener, test_deadline()) {
+                Ok(stream) => stream,
+                Err(error) => panic!("accept IDE context client failed: {error}"),
             };
             let request = match read_frame(&mut stream, test_deadline()) {
                 Ok(request) => request,
@@ -972,7 +1023,7 @@ mod tests {
     fn fetch_ide_context_prefers_primary_socket() {
         use std::os::unix::net::UnixListener;
 
-        let tempdir = tempfile::tempdir().expect("tempdir");
+        let tempdir = private_socket_dir();
         let primary_socket_path = tempdir.path().join("primary.sock");
         let legacy_socket_path = tempdir.path().join("legacy.sock");
         let primary_listener = UnixListener::bind(&primary_socket_path).expect("bind primary");
@@ -997,7 +1048,7 @@ mod tests {
     fn fetch_ide_context_falls_back_to_legacy_socket() {
         use std::os::unix::net::UnixListener;
 
-        let tempdir = tempfile::tempdir().expect("tempdir");
+        let tempdir = private_socket_dir();
         let primary_socket_path = tempdir.path().join("missing-primary.sock");
         let legacy_socket_path = tempdir.path().join("legacy.sock");
         let legacy_listener = UnixListener::bind(&legacy_socket_path).expect("bind legacy");
@@ -1020,13 +1071,15 @@ mod tests {
     fn fetch_ide_context_falls_back_to_uid_zero_legacy_socket() {
         use std::os::unix::net::UnixListener;
 
-        let tempdir = tempfile::tempdir().expect("tempdir");
+        let tempdir = private_socket_dir();
         let primary_socket_path = tempdir.path().join("missing-primary.sock");
         let legacy_socket_path = legacy_ipc_socket_paths(tempdir.path(), /*uid*/ 0)
             .into_iter()
             .next()
             .expect("UID-0 legacy socket path");
-        std::fs::create_dir(legacy_socket_path.parent().expect("legacy parent"))
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(legacy_socket_path.parent().expect("legacy parent"))
             .expect("create legacy parent");
         let legacy_listener = UnixListener::bind(&legacy_socket_path).expect("bind legacy");
         let server = spawn_ide_context_server(legacy_listener, "legacy-root");
@@ -1048,13 +1101,15 @@ mod tests {
     fn fetch_ide_context_falls_back_to_pre_migration_uid_zero_legacy_socket() {
         use std::os::unix::net::UnixListener;
 
-        let tempdir = tempfile::tempdir().expect("tempdir");
+        let tempdir = private_socket_dir();
         let primary_socket_path = tempdir.path().join("missing-primary.sock");
         let legacy_socket_paths = legacy_ipc_socket_paths(tempdir.path(), /*uid*/ 0);
         let pre_migration_socket_path = legacy_socket_paths
             .last()
             .expect("pre-migration UID-0 legacy socket path");
-        std::fs::create_dir(pre_migration_socket_path.parent().expect("legacy parent"))
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(pre_migration_socket_path.parent().expect("legacy parent"))
             .expect("create legacy parent");
         let legacy_listener =
             UnixListener::bind(pre_migration_socket_path).expect("bind pre-migration legacy");
@@ -1082,7 +1137,7 @@ mod tests {
     fn fetch_ide_context_does_not_fall_back_after_primary_timeout() {
         use std::os::unix::net::UnixListener;
 
-        let tempdir = tempfile::tempdir().expect("tempdir");
+        let tempdir = private_socket_dir();
         let primary_socket_path = tempdir.path().join("missing-primary.sock");
         let legacy_socket_path = tempdir.path().join("legacy.sock");
         let legacy_listener = UnixListener::bind(&legacy_socket_path).expect("bind legacy");
@@ -1107,13 +1162,14 @@ mod tests {
         use std::os::unix::net::UnixListener;
         use std::thread;
 
-        let tempdir = tempfile::tempdir().expect("tempdir");
+        let tempdir = private_socket_dir();
         let primary_socket_path = tempdir.path().join("primary.sock");
         let legacy_socket_path = tempdir.path().join("legacy.sock");
         let primary_listener = UnixListener::bind(&primary_socket_path).expect("bind primary");
         let legacy_listener = UnixListener::bind(&legacy_socket_path).expect("bind legacy");
         let server = thread::spawn(move || {
-            let (mut stream, _) = primary_listener.accept().expect("accept primary");
+            let mut stream =
+                accept_test_client(&primary_listener, test_deadline()).expect("accept primary");
             read_frame(&mut stream, test_deadline()).expect("read ide-context");
             write_frame(&mut stream, &json!({ "type": "unexpected" }))
                 .expect("write invalid response");
@@ -1169,12 +1225,12 @@ mod tests {
         use std::os::unix::net::UnixListener;
         use std::thread;
 
-        let tempdir = tempfile::tempdir().expect("tempdir");
+        let tempdir = private_socket_dir();
         let socket_path = tempdir.path().join("codex-ipc.sock");
         let listener = UnixListener::bind(&socket_path).expect("bind socket");
 
         let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
+            let mut stream = accept_test_client(&listener, test_deadline()).expect("accept");
 
             let ide_context = read_frame(&mut stream, test_deadline()).expect("read ide-context");
             assert_eq!(
