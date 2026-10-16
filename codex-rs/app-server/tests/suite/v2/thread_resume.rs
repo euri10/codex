@@ -2003,7 +2003,6 @@ async fn cold_resume_inferred_profile_obeys_managed_requirements() -> Result<()>
         reviewer,
         explicit_approval,
         explicit_reviewer,
-        typed_recovery,
     ) in [
         (
             "default_permissions = ':read-only'\n[allowed_permission_profiles]\n':read-only' = true\n",
@@ -2012,7 +2011,6 @@ async fn cold_resume_inferred_profile_obeys_managed_requirements() -> Result<()>
             "user",
             None,
             None,
-            true,
         ),
         (
             "allowed_sandbox_modes = ['read-only']\n",
@@ -2021,7 +2019,6 @@ async fn cold_resume_inferred_profile_obeys_managed_requirements() -> Result<()>
             "user",
             None,
             None,
-            true,
         ),
         (
             "allowed_approval_policies = ['on-request']\n",
@@ -2030,7 +2027,6 @@ async fn cold_resume_inferred_profile_obeys_managed_requirements() -> Result<()>
             "user",
             Some(AskForApproval::OnRequest),
             None,
-            true,
         ),
         (
             "allowed_approvals_reviewers = ['user']\n",
@@ -2039,18 +2035,16 @@ async fn cold_resume_inferred_profile_obeys_managed_requirements() -> Result<()>
             "auto_review",
             None,
             Some(ApprovalsReviewer::User),
-            true,
         ),
         (
-            // Core rejects this combination before returning a constrained config.
-            // It stays a safe generic refusal until core exposes a typed cause.
+            // Full access must offer explicit recovery when requirements now forbid it
+            // (louiselm-codex-resume-saved-policy-japy4.1).
             "allowed_sandbox_modes = ['read-only']\n",
             PermissionProfile::Disabled,
             "never",
             "user",
             Some(AskForApproval::OnRequest),
             None,
-            false,
         ),
     ] {
         let codex_home = TempDir::new()?;
@@ -2070,6 +2064,7 @@ async fn cold_resume_inferred_profile_obeys_managed_requirements() -> Result<()>
             &RolloutItem::TurnContext(context),
         )
         .await?;
+        let saved = std::fs::read(&fixture.rollout_file_path)?;
         std::fs::write(codex_home.path().join("requirements.toml"), requirements)?;
         let mut mcp = TestAppServer::builder()
             .with_codex_home(codex_home.path())
@@ -2087,20 +2082,10 @@ async fn cold_resume_inferred_profile_obeys_managed_requirements() -> Result<()>
         )
         .await??;
         assert_eq!(error.error.code, -32600);
-        if typed_recovery {
-            assert_eq!(
-                error.error.data,
-                Some(json!({"reason": "resume_permissions_unavailable"}))
-            );
-        } else {
-            assert_eq!(error.error.data, None);
-            assert!(
-                error
-                    .error
-                    .message
-                    .starts_with("failed to load configuration:")
-            );
-        }
+        assert_eq!(
+            error.error.data,
+            Some(json!({"reason": "resume_permissions_unavailable"}))
+        );
         let loaded: ThreadLoadedListResponse = mcp
             .request(|request_id| ClientRequest::ThreadLoadedList {
                 request_id,
@@ -2108,6 +2093,8 @@ async fn cold_resume_inferred_profile_obeys_managed_requirements() -> Result<()>
             })
             .await?;
         assert_eq!(loaded.data, Vec::<String>::new());
+        assert_eq!(std::fs::read(&fixture.rollout_file_path)?, saved);
+        assert!(server.received_requests().await.unwrap().is_empty());
         let resume_id = mcp
             .send_thread_resume_request(ThreadResumeParams {
                 thread_id: fixture.conversation_id,
@@ -2127,6 +2114,93 @@ async fn cold_resume_inferred_profile_obeys_managed_requirements() -> Result<()>
         );
         assert_eq!(response.approval_policy, AskForApproval::OnRequest);
         assert_eq!(response.approvals_reviewer, ApprovalsReviewer::User);
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_resume_preserves_explicit_policy_and_unrelated_config_errors() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    let fixture = setup_rollout_fixture(codex_home.path(), &server.uri()).await?;
+    let context = serde_json::from_value(json!({
+        "cwd": codex_home.path(),
+        "approval_policy": "never",
+        "approvals_reviewer": "user",
+        "sandbox_policy": {"type": "danger-full-access"},
+        "permission_profile": PermissionProfile::Disabled,
+        "model": "gpt-5.4",
+        "summary": "auto",
+    }))?;
+    append_rollout_item_to_path(
+        &fixture.rollout_file_path,
+        &RolloutItem::TurnContext(context),
+    )
+    .await?;
+    let saved = std::fs::read(&fixture.rollout_file_path)?;
+    std::fs::write(
+        codex_home.path().join("requirements.toml"),
+        "allowed_sandbox_modes = ['read-only']\n",
+    )?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+
+    for (overrides, expected_message) in [
+        (
+            ThreadResumeParams {
+                permissions: Some(BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS.to_string()),
+                ..Default::default()
+            },
+            "requirements do not allow `sandbox_mode = \"danger-full-access\"`",
+        ),
+        (
+            ThreadResumeParams {
+                approval_policy: Some(AskForApproval::Never),
+                ..Default::default()
+            },
+            "requirements do not allow `sandbox_mode = \"danger-full-access\"`",
+        ),
+        (
+            ThreadResumeParams {
+                config: Some([("bypass_hook_trust".to_string(), json!("invalid"))].into()),
+                ..Default::default()
+            },
+            "`bypass_hook_trust` override must be a boolean",
+        ),
+    ] {
+        let resume_id = mcp
+            .send_thread_resume_request(ThreadResumeParams {
+                thread_id: fixture.conversation_id.clone(),
+                ..overrides
+            })
+            .await?;
+        let error: JSONRPCError = timeout(
+            DEFAULT_READ_TIMEOUT,
+            mcp.read_stream_until_error_message(RequestId::Integer(resume_id)),
+        )
+        .await??;
+        assert_eq!(error.error.code, -32600);
+        assert_eq!(error.error.data, None);
+        assert!(
+            error
+                .error
+                .message
+                .starts_with("failed to load configuration:")
+                && error.error.message.contains(expected_message),
+            "unexpected error: {:?}",
+            error.error
+        );
+        let loaded: ThreadLoadedListResponse = mcp
+            .request(|request_id| ClientRequest::ThreadLoadedList {
+                request_id,
+                params: ThreadLoadedListParams::default(),
+            })
+            .await?;
+        assert_eq!(loaded.data, Vec::<String>::new());
+        assert_eq!(std::fs::read(&fixture.rollout_file_path)?, saved);
         assert!(server.received_requests().await.unwrap().is_empty());
     }
     Ok(())

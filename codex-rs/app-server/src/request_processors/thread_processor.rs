@@ -25,6 +25,7 @@ use codex_app_server_protocol::ThreadSectionAppearance;
 use codex_app_server_protocol::ThreadSectionMoveParams;
 use codex_app_server_protocol::ThreadSectionMoveResponse;
 use codex_config::types::WindowsSandboxModeToml;
+use codex_core::config::RestrictedFullAccessWithNeverApprovalError;
 use codex_extension_api::ExtensionDataInit;
 use codex_extension_api::ThreadIdleCause;
 use codex_protocol::SanitizedGitUrl;
@@ -3991,7 +3992,20 @@ impl ThreadRequestProcessor {
                     .config_manager
                     .load_for_cwd(request_overrides, typesafe_overrides, history_cwd)
                     .await
-                    .map_err(|err| config_load_error(&err))?;
+                    .map_err(|err| {
+                        if restored_permission_profile_id.is_some()
+                            && restored_approval_policy.is_some()
+                            && err.get_ref().is_some_and(
+                                <dyn std::error::Error + Send + Sync + 'static>::is::<
+                                    RestrictedFullAccessWithNeverApprovalError,
+                                >,
+                            )
+                        {
+                            resume_permissions_unavailable()
+                        } else {
+                            config_load_error(&err)
+                        }
+                    })?;
                 *prepared_config = Some(PreparedResumeConfig {
                     state: config_state,
                     config,

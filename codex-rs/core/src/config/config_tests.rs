@@ -11244,6 +11244,11 @@ sandbox_mode = "danger-full-access"
         .expect_err("requirements-constrained yolo should require sandbox approval");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(err.get_ref().is_some_and(
+        <dyn std::error::Error + Send + Sync + 'static>::is::<
+            RestrictedFullAccessWithNeverApprovalError,
+        >,
+    ));
     assert_eq!(
         err.to_string(),
         "`approval_policy = \"never\"` cannot be used because requirements do not allow `sandbox_mode = \"danger-full-access\"`; Codex would fall back to read-only permissions with approvals disabled. Choose an `approval_policy` based on what you need, such as `on-request`, or choose an allowed sandbox mode."
@@ -11278,6 +11283,11 @@ default_permissions = "dev"
         .expect_err("requirements-constrained full-access profile should require sandbox approval");
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(err.get_ref().is_some_and(
+        <dyn std::error::Error + Send + Sync + 'static>::is::<
+            RestrictedFullAccessWithNeverApprovalError,
+        >,
+    ));
     assert_eq!(
         err.to_string(),
         "`approval_policy = \"never\"` cannot be used because requirements do not allow `sandbox_mode = \"danger-full-access\"`; Codex would fall back to read-only permissions with approvals disabled. Choose an `approval_policy` based on what you need, such as `on-request`, or choose an allowed sandbox mode."

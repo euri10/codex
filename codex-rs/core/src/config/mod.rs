@@ -228,6 +228,13 @@ const DEFAULT_IGNORE_LARGE_UNTRACKED_FILES: i64 = 10 * 1024 * 1024;
 #[error("approval_policy = \"untrusted\" is no longer supported; remove this setting")]
 pub struct UnsupportedUntrustedApprovalPolicyError;
 
+/// Requirements would force Full access to read-only while approvals are disabled.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "`approval_policy = \"never\"` cannot be used because requirements do not allow `sandbox_mode = \"danger-full-access\"`; Codex would fall back to read-only permissions with approvals disabled. Choose an `approval_policy` based on what you need, such as `on-request`, or choose an allowed sandbox mode."
+)]
+pub struct RestrictedFullAccessWithNeverApprovalError;
+
 /// Compatibility-only config retained so legacy `ghost_snapshot` settings
 /// continue to load even though snapshots are no longer produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4118,7 +4125,7 @@ impl Config {
         {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
-                "`approval_policy = \"never\"` cannot be used because requirements do not allow `sandbox_mode = \"danger-full-access\"`; Codex would fall back to read-only permissions with approvals disabled. Choose an `approval_policy` based on what you need, such as `on-request`, or choose an allowed sandbox mode.",
+                RestrictedFullAccessWithNeverApprovalError,
             ));
         }
         if permission_profile_was_constrained {
