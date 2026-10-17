@@ -63,8 +63,11 @@ enum MarketplaceSubcommand {
     after_help = "Examples:\n  codex plugin marketplace add ./path/to/marketplace\n  codex plugin marketplace add owner/repo --ref main\n  codex plugin marketplace add https://github.com/owner/repo --sparse plugins/foo"
 )]
 struct AddMarketplaceArgs {
-    /// Marketplace source: a local path, owner/repo[@ref], HTTPS Git URL, or SSH Git URL.
-    #[arg(value_name = "SOURCE")]
+    /// Marketplace source: a local path, `owner/repo[@ref]`, HTTPS Git URL, or SSH Git URL.
+    #[arg(
+        value_name = "SOURCE",
+        help = "Marketplace source: a local path, owner/repo[@ref], HTTPS Git URL, or SSH Git URL"
+    )]
     source: String,
 
     /// Git ref to fetch for Git marketplace sources.

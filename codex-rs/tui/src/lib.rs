@@ -3025,6 +3025,10 @@ requires_openai_auth = {requires_openai_auth}
 
     #[tokio::test]
     async fn default_daemon_auto_connect_probes_socket_only() -> color_eyre::Result<()> {
+        // Keep the Unix socket path short even when TMPDIR is disk-backed and deeply nested.
+        #[cfg(unix)]
+        let codex_home = TempDir::new_in("/tmp")?;
+        #[cfg(not(unix))]
         let codex_home = TempDir::new()?;
         let socket_path =
             codex_app_server_client::app_server_control_socket_path(codex_home.path())?;

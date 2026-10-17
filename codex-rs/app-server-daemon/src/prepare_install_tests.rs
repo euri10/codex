@@ -63,34 +63,46 @@ fn package(root: &Path, version: &str) -> PathBuf {
 
 #[tokio::test]
 async fn seeds_full_package() {
-    let temp = tempfile::TempDir::new().expect("temp");
-    let home = temp.path().join("home");
-    let daemon = daemon(&home);
-    let settings = DaemonSettings::default();
-    let old = temp.path().join("old");
-    let old_bin = package(&old, "0.152.0");
-    prepare_from_package(
-        &daemon,
-        &settings,
-        InstallMode::Missing,
-        Some(&old),
-        &old_bin,
-        |_| Ok(true),
-    )
-    .await
-    .expect("seed");
+    for (version, follows_latest) in [
+        ("0.152.0", true),
+        ("0.154.0-alpha.1", false),
+        ("0.152.0+local", false),
+        ("0.0.0", false),
+    ] {
+        let temp = tempfile::TempDir::new().expect("temp");
+        let home = temp.path().join("home");
+        let daemon = daemon(&home);
+        let settings = DaemonSettings::default();
+        let old = temp.path().join("old");
+        // The executable's reported version and its manifest must agree.
+        let old_bin = package(&old, version);
+        prepare_from_package(
+            &daemon,
+            &settings,
+            InstallMode::Missing,
+            Some(&old),
+            &old_bin,
+            |_| Ok(true),
+        )
+        .await
+        .expect("seed");
 
-    let standalone = home.join("packages/app-server-daemon");
-    let selected = std::fs::canonicalize(standalone.join("current")).expect("selected");
-    assert_eq!(
-        std::fs::read(selected.join("codex-resources/nested/runtime")).expect("runtime"),
-        b"runtime"
-    );
-    assert_eq!(
-        std::fs::read_to_string(standalone.join("auto-update-version")).expect("marker"),
-        selected.file_name().expect("name").to_string_lossy()
-    );
-    assert!(validate_package(&selected).is_ok());
+        let standalone = home.join("packages/app-server-daemon");
+        let selected = std::fs::canonicalize(standalone.join("current")).expect("selected");
+        assert_eq!(
+            std::fs::read(selected.join("codex-resources/nested/runtime")).expect("runtime"),
+            b"runtime"
+        );
+        let name = selected.file_name().expect("name").to_string_lossy();
+        assert_eq!(name.starts_with("local-"), !follows_latest);
+        let marker = standalone.join("auto-update-version");
+        if follows_latest {
+            assert_eq!(std::fs::read_to_string(marker).expect("marker"), name);
+        } else {
+            assert!(!marker.try_exists().expect("marker state"));
+        }
+        assert!(validate_package(&selected).is_ok());
+    }
 }
 
 #[tokio::test]

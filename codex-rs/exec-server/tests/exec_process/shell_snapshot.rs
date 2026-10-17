@@ -85,6 +85,8 @@ async fn shell_snapshot_concurrent_replays_keep_independent_readers(
     let command = if sandbox_mode == SnapshotSandbox::WorkspaceWrite {
         // Broad /tmp grants must not expose the file while it still has a name.
         "if /bin/cat \"$SNAPSHOT_TRANSPORT_PROBE\" >/dev/null 2>&1 || (printf poisoned >> \"$SNAPSHOT_TRANSPORT_PROBE\") 2>/dev/null || /bin/mv \"$SNAPSHOT_TRANSPORT_PROBE\" \"$HOME/stolen\" 2>/dev/null; then exit 44; fi\n"
+    } else if deny_fd_path {
+        "if /bin/ls /dev/fd >/dev/null 2>&1; then exit 47; fi\n"
     } else {
         ""
     };
@@ -102,8 +104,15 @@ async fn shell_snapshot_concurrent_replays_keep_independent_readers(
             FileSystemAccessMode::Write,
         ));
         if deny_fd_path {
+            // Linux /dev/fd is a symlink that bwrap cannot use as a mount
+            // destination. Deny its backing procfs instead, including fd aliases.
+            let fd_path = if cfg!(target_os = "linux") {
+                "/proc"
+            } else {
+                "/dev/fd"
+            };
             policy.entries.push(FileSystemSandboxEntry::new(
-                PathUri::from_host_native_path("/dev/fd")?.into(),
+                PathUri::from_host_native_path(fd_path)?.into(),
                 FileSystemAccessMode::Deny,
             ));
         } else {
@@ -172,7 +181,7 @@ async fn shell_snapshot_concurrent_replays_keep_independent_readers(
                 collect_process_output_from_events(started.process).await?;
             assert!(
                 output.ends_with(&format!("restored:input-{index}")),
-                "{output:?}"
+                "stdout={output:?}, stderr={errors:?}, status={status:?}, closed={closed}"
             );
             if shell == "zsh" {
                 assert!(

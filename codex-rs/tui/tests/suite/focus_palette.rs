@@ -563,7 +563,8 @@ pub(super) fn write_test_config(codex_home: &Path, repo_root: &Path) -> Result<(
 fn no_daemon_skips_startup_and_discovery() -> Result<()> {
     for running in [false, true] {
         let workspace = tempfile::tempdir()?;
-        let home = tempfile::tempdir()?;
+        // Only the socket-bearing home needs a short path; the workspace still honors TMPDIR.
+        let home = tempfile::tempdir_in("/tmp")?;
         write_test_config(home.path(), workspace.path())?;
         let config = home.path().join("config.toml");
         let contents = std::fs::read_to_string(&config)?;

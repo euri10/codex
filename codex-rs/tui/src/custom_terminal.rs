@@ -183,7 +183,7 @@ where
     B: Backend<Error = io::Error>,
     B: Write,
 {
-    /// Creates a new [`Terminal`] with the given [`Backend`] and [`TerminalOptions`].
+    /// Creates a new [`Terminal`] with the given [`Backend`].
     pub fn with_options(mut backend: B) -> io::Result<Self> {
         let screen_size = backend.size()?;
         let cursor_pos = backend.get_cursor_position().unwrap_or_else(|err| {
@@ -337,7 +337,7 @@ where
 
     /// Draws a single frame to the terminal.
     ///
-    /// Returns a [`CompletedFrame`] if successful, otherwise a [`std::io::Error`].
+    /// Returns `Ok(())` if successful, otherwise a [`std::io::Error`].
     ///
     /// If the render callback passed to this method can fail, use [`try_draw`] instead.
     ///
@@ -349,7 +349,7 @@ where
     /// This method will:
     ///
     /// - autoresize the terminal if necessary
-    /// - call the render callback, passing it a [`Frame`] reference to render to
+    /// - call the render callback, passing it a `Frame` reference to render to
     /// - flush the current internal state by copying the current buffer to the backend
     /// - move the cursor to the last known position if it was set during the rendering closure
     ///
@@ -379,7 +379,7 @@ where
 
     /// Tries to draw a single frame to the terminal.
     ///
-    /// Returns [`Result::Ok`] containing a [`CompletedFrame`] if successful, otherwise
+    /// Returns `Ok(())` if successful, otherwise
     /// [`Result::Err`] containing the [`std::io::Error`] that caused the failure.
     ///
     /// This is the equivalent of [`Terminal::draw`] but the render callback is a function or
@@ -393,19 +393,15 @@ where
     /// This method will:
     ///
     /// - autoresize the terminal if necessary
-    /// - call the render callback, passing it a [`Frame`] reference to render to
+    /// - call the render callback, passing it a `Frame` reference to render to
     /// - flush the current internal state by copying the current buffer to the backend
     /// - move the cursor to the last known position if it was set during the rendering closure
-    /// - return a [`CompletedFrame`] with the current buffer and the area of the terminal
     ///
     /// The render callback passed to `try_draw` can return any [`Result`] with an error type that
     /// can be converted into an [`std::io::Error`] using the [`Into`] trait. This makes it possible
     /// to use the `?` operator to propagate errors that occur during rendering. If the render
     /// callback returns an error, the error will be returned from `try_draw` as an
     /// [`std::io::Error`] and the terminal will not be updated.
-    ///
-    /// The [`CompletedFrame`] returned by this method can be useful for debugging or testing
-    /// purposes, but it is often not used in regular applicationss.
     ///
     /// The render callback should fully render the entire frame when called, including areas that
     /// are unchanged from the previous frame. This is because each frame is compared to the

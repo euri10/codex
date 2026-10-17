@@ -338,8 +338,8 @@ struct TableColumnMetrics {
 ///
 /// Use this when the caller does not have a concrete render width yet (for
 /// example, snapshot tests or contexts that intentionally defer wrapping). If
-/// a viewport width is known, prefer [`render_markdown_text_with_width`] so
-/// table fallback and line wrapping decisions match the visible terminal.
+/// an internal caller knows the viewport width, it can use `render_markdown_text_with_width`
+/// so table fallback and line wrapping decisions match the visible terminal.
 pub fn render_markdown_text(input: &str) -> Text<'static> {
     render_markdown_text_with_width(input, /*width*/ None)
 }

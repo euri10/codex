@@ -58,7 +58,7 @@ struct FakeInstallerHttp {
 #[tokio::test]
 async fn explicit_update_migrates_running_and_stopped_installations() {
     for (running, local) in [(false, false), (true, false), (false, true), (true, true)] {
-        let home = TempDir::new().unwrap();
+        let home = socket_test_home();
         let (legacy, release) = manual_update_daemon(&home);
         let root = home.path().join("packages/standalone");
         if local {
@@ -274,6 +274,67 @@ async fn cancelling_installer_stops_children_and_releases_fallback_lock() {
 }
 
 #[cfg(unix)]
+fn socket_test_home() -> TempDir {
+    // These packages contain tiny shell scripts, not debug executables. Keep
+    // their real Unix socket addresses independent of the caller's TMPDIR.
+    tempfile::tempdir_in("/tmp").expect("short socket test home")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn manual_update_socket_home_stays_short_under_long_tmpdir() {
+    use tokio::io::AsyncReadExt;
+    use tokio::io::AsyncWriteExt;
+
+    const PROBE: &str = "CODEX_TEST_SHORT_UPDATE_HOME_PROBE";
+    if std::env::var_os(PROBE).is_none() {
+        let storage = TempDir::new().expect("fixture storage");
+        let long_tmp = storage.path().join("long-tmpdir-".repeat(12));
+        std::fs::create_dir(&long_tmp).expect("long temp directory");
+        let output = tokio::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "update_loop::tests::manual_update_socket_home_stays_short_under_long_tmpdir",
+                "--nocapture",
+            ])
+            .env("TMPDIR", &long_tmp)
+            .env(PROBE, "1")
+            .output()
+            .await
+            .expect("socket fixture subprocess");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "stdout={stdout}\nstderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "subprocess must run the socket probe: {stdout}"
+        );
+    } else {
+        assert!(std::env::temp_dir().as_os_str().len() > 128);
+        let home = socket_test_home();
+        let (daemon, _) = manual_update_daemon(&home);
+        let socket_path = daemon.manual_update_socket_path();
+        codex_uds::prepare_private_socket_directory(socket_path.parent().expect("socket parent"))
+            .await
+            .expect("socket directory");
+        let mut listener = codex_uds::UnixListener::bind(&socket_path)
+            .await
+            .expect("updater socket");
+        let mut client = codex_uds::UnixStream::connect(&socket_path)
+            .await
+            .expect("socket client");
+        let mut server = listener.accept().await.expect("socket connection");
+        client.write_all(b"fixture").await.expect("socket write");
+        let mut bytes = [0; 7];
+        server.read_exact(&mut bytes).await.expect("socket read");
+        assert_eq!(&bytes, b"fixture");
+    }
+}
+
+#[cfg(unix)]
 fn manual_update_daemon(home: &TempDir) -> (Daemon, String) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -325,7 +386,7 @@ async fn manual_request_retries_after_updater_replacement() {
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
 
-    let home = TempDir::new().expect("home");
+    let home = socket_test_home();
     let (daemon, _) = manual_update_daemon(&home);
     let socket_path = daemon.manual_update_socket_path();
     codex_uds::prepare_private_socket_directory(socket_path.parent().expect("socket parent"))
@@ -378,7 +439,7 @@ async fn manual_request_retries_after_updater_replacement() {
 async fn manual_request_recovers_when_one_shot_updater_exits() {
     use tokio::io::AsyncReadExt;
 
-    let home = TempDir::new().expect("home");
+    let home = socket_test_home();
     let (daemon, _) = manual_update_daemon(&home);
     let socket_path = daemon.manual_update_socket_path();
     codex_uds::prepare_private_socket_directory(socket_path.parent().expect("socket parent"))
@@ -417,7 +478,7 @@ async fn unsupported_request_preserves_updater_schedule() {
     use tokio::io::AsyncReadExt;
     use tokio::io::AsyncWriteExt;
 
-    let home = TempDir::new().expect("home");
+    let home = socket_test_home();
     let (daemon, _) = manual_update_daemon(&home);
     let daemon = std::sync::Arc::new(daemon);
     let identity = executable_identity(&daemon.managed_codex_bin)
@@ -552,7 +613,7 @@ async fn daemon_start_and_restart_preserve_launch_features() {
             ("code_mode_host".to_string(), false),
         ]),
     ] {
-        let home = TempDir::new().unwrap();
+        let home = socket_test_home();
         let (daemon, _) = manual_update_daemon(&home);
         let args_path = home.path().join("launch-args");
         std::fs::write(
@@ -625,7 +686,7 @@ async fn confirmed_feature_restart_preserves_ownership_and_skips_matching_settin
     use std::collections::BTreeMap;
 
     for managed in [true, false] {
-        let home = TempDir::new().unwrap();
+        let home = socket_test_home();
         let (daemon, _) = manual_update_daemon(&home);
         std::fs::write(&daemon.settings_file,
             r#"{"featureOverrides":{"auth_elicitation":true,"api_key_model_discovery":true},"updater":{"autoUpdateEnabled":false},"shutdownGraceSeconds":0}"#
@@ -698,7 +759,7 @@ async fn check_manual_update_restart(package_directory: &str) {
     use tokio::io::AsyncWriteExt;
 
     let local_package = package_directory == "app-server-daemon";
-    let home = TempDir::new().expect("home");
+    let home = socket_test_home();
     let (mut daemon, mut release) = manual_update_daemon(&home);
     let standalone = home.path().join("packages").join(package_directory);
     if local_package {
@@ -918,7 +979,7 @@ async fn update_rejects_a_package_root_change_during_download() {
             ))
         }
     }
-    let home = TempDir::new().unwrap();
+    let home = socket_test_home();
     let (daemon, _) = manual_update_daemon(&home);
     let identity = executable_identity(&daemon.managed_codex_bin)
         .await
@@ -938,7 +999,7 @@ async fn update_rejects_a_package_root_change_during_download() {
 #[cfg(unix)]
 #[tokio::test]
 async fn daemon_owned_updates_require_and_request_an_isolated_installer() {
-    let home = TempDir::new().unwrap();
+    let home = socket_test_home();
     let (mut daemon, release) = manual_update_daemon(&home);
     let root = home.path().join("packages/app-server-daemon");
     std::fs::rename(home.path().join("packages/standalone"), &root).unwrap();

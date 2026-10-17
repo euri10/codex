@@ -1,6 +1,6 @@
 //! In-process app-server runtime host for local embedders.
 //!
-//! This module runs the existing [`MessageProcessor`] and outbound routing logic
+//! This module runs the existing `MessageProcessor` and outbound routing logic
 //! on Tokio tasks, but replaces socket/stdio transports with bounded in-memory
 //! channels. The intent is to preserve app-server semantics while avoiding a
 //! process boundary for CLI surfaces that run in the same process.

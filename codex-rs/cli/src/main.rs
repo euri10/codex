@@ -166,10 +166,12 @@ enum Subcommand {
     /// Manage Codex plugins.
     Plugin(PluginCli),
 
-    /// [experimental] Run the app server or related tooling.
+    /// Experimental: run the app server or related tooling.
+    #[clap(about = "[experimental] Run the app server or related tooling")]
     AppServer(AppServerCommand),
 
-    /// [experimental] Manage the app-server daemon with remote control enabled.
+    /// Experimental: manage the app-server daemon with remote control enabled.
+    #[clap(about = "[experimental] Manage the app-server daemon with remote control enabled")]
     RemoteControl(RemoteControlCommand),
 
     /// Launch the Desktop app (opens the app installer if missing).
@@ -220,8 +222,12 @@ enum Subcommand {
     /// Fork a previous interactive session (picker by default; use --last to fork the most recent).
     Fork(ForkCommand),
 
-    /// [EXPERIMENTAL] Browse tasks from Codex Cloud and apply changes locally.
-    #[clap(name = "cloud", alias = "cloud-tasks")]
+    /// Experimental: browse tasks from Codex Cloud and apply changes locally.
+    #[clap(
+        name = "cloud",
+        alias = "cloud-tasks",
+        about = "[EXPERIMENTAL] Browse tasks from Codex Cloud and apply changes locally"
+    )]
     Cloud(CloudTasksCli),
 
     /// Internal: run the responses API proxy.
@@ -232,7 +238,8 @@ enum Subcommand {
     #[clap(hide = true, name = "stdio-to-uds")]
     StdioToUds(StdioToUdsCommand),
 
-    /// [EXPERIMENTAL] Run the standalone exec-server service.
+    /// Experimental: run the standalone exec-server service.
+    #[clap(about = "[EXPERIMENTAL] Run the standalone exec-server service")]
     ExecServer(ExecServerCommand),
 
     /// Inspect feature flags.
@@ -597,7 +604,15 @@ struct AppServerCommand {
     /// enabled = false
     /// ```
     ///
-    /// See https://developers.openai.com/codex/config-advanced/#metrics for more details.
+    // Rustdoc needs a link; Clap's literal long help keeps the bare URL.
+    #[cfg_attr(
+        doc,
+        doc = "See <https://developers.openai.com/codex/config-advanced/#metrics> for more details."
+    )]
+    #[cfg_attr(
+        not(doc),
+        doc = "See https://developers.openai.com/codex/config-advanced/#metrics for more details."
+    )]
     #[arg(long = "analytics-default-enabled")]
     analytics_default_enabled: bool,
 
@@ -614,14 +629,19 @@ enum AppServerSubcommand {
     /// Proxy stdio bytes to the running app-server control socket.
     Proxy(AppServerProxyCommand),
 
-    /// [experimental] Generate TypeScript bindings for the app server protocol.
+    /// Experimental: generate TypeScript bindings for the app server protocol.
+    #[clap(about = "[experimental] Generate TypeScript bindings for the app server protocol")]
     GenerateTs(GenerateTsCommand),
 
-    /// [experimental] Generate JSON Schema for the app server protocol.
+    /// Experimental: generate JSON Schema for the app server protocol.
+    #[clap(about = "[experimental] Generate JSON Schema for the app server protocol")]
     GenerateJsonSchema(GenerateJsonSchemaCommand),
 
-    /// [internal] Generate internal JSON Schema artifacts for Codex tooling.
-    #[clap(hide = true)]
+    /// Internal: generate internal JSON Schema artifacts for Codex tooling.
+    #[clap(
+        hide = true,
+        about = "[internal] Generate internal JSON Schema artifacts for Codex tooling"
+    )]
     GenerateInternalJsonSchema(GenerateInternalJsonSchemaCommand),
 }
 
@@ -664,8 +684,11 @@ enum AppServerDaemonSubcommand {
     /// Print local CLI and running app-server versions as JSON.
     Version,
 
-    /// [internal] Run the detached pid-backed standalone updater loop.
-    #[clap(hide = true)]
+    /// Internal: run the detached pid-backed standalone updater loop.
+    #[clap(
+        hide = true,
+        about = "[internal] Run the detached pid-backed standalone updater loop"
+    )]
     PidUpdateLoop {
         /// Check support for daemon-owned packages without starting the updater.
         #[arg(long, hide = true)]

@@ -277,7 +277,7 @@ impl ShellSnapshotCache {
             let state_variables = state_variables.join(" ");
             format!("eval \"unset {state_variables}\n{state_expansion}\"")
         };
-        let shell_start = prepared.command.len() - params.argv.len();
+        let mut shell_start = prepared.command.len() - params.argv.len();
         // Automatic startup files run before the restoration script and could
         // reintroduce environment variables that the snapshot already filtered.
         let (shell_flag, startup) = match shell_type {
@@ -286,6 +286,13 @@ impl ShellSnapshotCache {
             ShellType::Sh => ("-c", ""),
             ShellType::PowerShell | ShellType::Cmd => unreachable!(),
         };
+        if shell_type == ShellType::Bash {
+            // Bash's remote-daemon startup path can read .bashrc even with -p.
+            prepared
+                .command
+                .insert(shell_start + 1, "--norc".to_string());
+            shell_start += 1;
+        }
         prepared.command[shell_start + 1] = shell_flag.to_string();
         prepared.command[shell_start + 2] = format!(
             "{startup}if ! {restore} >/dev/null; then printf 'failed to restore shell snapshot\\n' >&2; fi\n{}",

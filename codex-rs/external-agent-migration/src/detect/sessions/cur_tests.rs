@@ -35,6 +35,33 @@ fn detects_cur_transcript_with_project_cwd() {
 }
 
 #[test]
+fn detects_cur_transcript_with_multiple_punctuated_ancestors() {
+    let root = TempDir::new().expect("tempdir");
+    let project_root = root
+        .path()
+        .join("parent-with-dashes")
+        .join("another-ancestor")
+        .join("my-project");
+    fs::create_dir_all(&project_root).expect("project root");
+    let external_agent_home = root.path().join(".external");
+    let transcript = write_transcript(
+        &external_agent_home,
+        &encode_project_path(&project_root),
+        "nested-session",
+        "nested request",
+    );
+
+    assert_eq!(
+        detect_recent_cur_sessions(&external_agent_home, root.path()).expect("detect sessions"),
+        vec![ExternalAgentSessionMigration {
+            path: transcript,
+            cwd: project_root,
+            title: Some("nested request".to_string()),
+        }]
+    );
+}
+
+#[test]
 fn detects_projectless_cur_transcript_without_embedded_metadata() {
     let root = TempDir::new().expect("tempdir");
     let external_agent_home = root.path().join(".cursor");

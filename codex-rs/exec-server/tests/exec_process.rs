@@ -238,7 +238,7 @@ async fn shell_snapshot_v2_filters_profile_exports_and_stays_in_memory(
     let wc = profile_path_entry.join("wc");
     std::fs::write(
         &wc,
-        "#!/bin/sh\nprintf x >> \"$HOME/tool-captures\"\nexec /usr/bin/wc \"$@\"\n",
+        "#!/bin/sh\nif [ -w \"$HOME\" ]; then printf x >> \"$HOME/tool-captures\"; fi\nexec /usr/bin/wc \"$@\"\n",
     )?;
     std::fs::set_permissions(&wc, std::fs::Permissions::from_mode(0o755))?;
     let posix_shell = matches!(shell_name, "sh" | "bash-sh");
@@ -258,7 +258,7 @@ async fn shell_snapshot_v2_filters_profile_exports_and_stays_in_memory(
     std::fs::write(
         &profile_path,
         format!(
-            "printf x >> \"$HOME/captures\"\nexport PATH=\"$HOME/profile-bin:/usr/bin:/bin\"\nexport PROFILE_ALLOWED=profile\nexport PROFILE_SECRET=secret\nexport PROFILE_DENIED=denied\nprofile_helper() {{ printf helper; }}\nif [ -n \"${{BASH_VERSION-}}\" ]; then\n  shopt -s extglob nocasematch\n  eval 'profile_helper() {{ case $1 in @(foo|bar)*) printf helper ;; *) return 1 ;; esac; }}'\nfi\nset -u\n{shadowed_builtins}{padding}"
+            "if [ -w \"$HOME\" ]; then printf x >> \"$HOME/captures\"; fi\nexport PATH=\"$HOME/profile-bin:/usr/bin:/bin\"\nexport PROFILE_ALLOWED=profile\nexport PROFILE_SECRET=secret\nexport PROFILE_DENIED=denied\nprofile_helper() {{ printf helper; }}\nif [ -n \"${{BASH_VERSION-}}\" ]; then\n  shopt -s extglob nocasematch\n  eval 'profile_helper() {{ case $1 in @(foo|bar)*) printf helper ;; *) return 1 ;; esac; }}'\nfi\nset -u\n{shadowed_builtins}{padding}"
         ),
     )?;
     if shell_name == "zsh" && automatic_startup {
@@ -328,6 +328,14 @@ async fn shell_snapshot_v2_filters_profile_exports_and_stays_in_memory(
     );
 
     for attempt in 0..2 {
+        let sandboxed = use_sandbox && attempt == 0;
+        let command = if sandboxed {
+            format!(
+                "if (printf forbidden > \"$HOME/unauthorized-write\") 2>/dev/null; then exit 44; fi\n{command}"
+            )
+        } else {
+            command.clone()
+        };
         let started = context
             .backend
             .start(ExecParams {
@@ -347,7 +355,7 @@ async fn shell_snapshot_v2_filters_profile_exports_and_stays_in_memory(
                 tty,
                 pipe_stdin: false,
                 arg0: (shell_name == "bash-sh").then(|| "sh".to_string()),
-                sandbox: (use_sandbox && attempt == 0).then(|| {
+                sandbox: sandboxed.then(|| {
                     FileSystemSandboxContext::from_permission_profile(
                         PermissionProfile::read_only(),
                         cwd.clone(),
@@ -364,6 +372,10 @@ async fn shell_snapshot_v2_filters_profile_exports_and_stays_in_memory(
             (stdout, stderr, status, closed),
             (expected_stdout.clone(), String::new(), Some(0), true,)
         );
+        if sandboxed {
+            assert!(!home.path().join("unauthorized-write").exists());
+            assert!(!home.path().join("captures").exists());
+        }
     }
 
     assert_eq!(std::fs::read_to_string(home.path().join("captures"))?, "x");
@@ -1255,7 +1267,10 @@ async fn assert_exec_process_write_then_read(use_remote: bool) -> Result<()> {
     Ok(())
 }
 
-async fn assert_exec_process_write_then_read_without_tty(use_remote: bool) -> Result<()> {
+async fn assert_exec_process_write_then_read_without_tty(
+    use_remote: bool,
+    early_stdin_close: bool,
+) -> Result<()> {
     let context = create_process_context(use_remote).await?;
     let process_id = "proc-stdin-pipe".to_string();
     let session = context
@@ -1284,7 +1299,13 @@ async fn assert_exec_process_write_then_read_without_tty(use_remote: bool) -> Re
     assert_eq!(session.process.process_id().as_str(), process_id);
 
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let write_response = session.process.write(b"hello\n".to_vec()).await?;
+    let mut input = b"hello\n".to_vec();
+    if early_stdin_close {
+        // The child exits after one line. More than a pipe's capacity forces
+        // the executor writer to encounter EPIPE, not just enqueue a small write.
+        input.resize(1024 * 1024, b'x');
+    }
+    let write_response = session.process.write(input).await?;
     assert_eq!(write_response.status, WriteStatus::Accepted);
     let StartedExecProcess { process, .. } = session;
     let wake_rx = process.subscribe_wake();
@@ -1766,14 +1787,18 @@ async fn exec_process_write_then_read(use_remote: bool) -> Result<()> {
     assert_exec_process_write_then_read(use_remote).await
 }
 
-#[test_case(false ; "local")]
-#[test_case(true ; "remote")]
+#[test_case(false, false; "local")]
+#[test_case(true, false; "remote")]
+#[test_case(true, true; "remote_early_stdin_close")]
 #[cfg_attr(not(unix), ignore = "Unix-only exec-server process test")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 // Serialize tests that launch a real exec-server process through the full CLI.
 #[serial_test::serial(remote_exec_server)]
-async fn exec_process_write_then_read_without_tty(use_remote: bool) -> Result<()> {
-    assert_exec_process_write_then_read_without_tty(use_remote).await
+async fn exec_process_write_then_read_without_tty(
+    use_remote: bool,
+    early_stdin_close: bool,
+) -> Result<()> {
+    assert_exec_process_write_then_read_without_tty(use_remote, early_stdin_close).await
 }
 
 #[test_case(

@@ -28,8 +28,9 @@ use codex_websocket_auth::WebsocketAuthArgs;
 use crate::exec_server_auth;
 use crate::exec_server_telemetry;
 
-/// [EXPERIMENTAL] Run the standalone exec-server service.
+/// Experimental: run the standalone exec-server service.
 #[derive(Debug, Parser)]
+#[command(about = "[EXPERIMENTAL] Run the standalone exec-server service")]
 pub(super) struct ExecServerCommand {
     #[command(subcommand)]
     pub(super) command: Option<ExecServerSubcommand>,

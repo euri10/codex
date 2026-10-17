@@ -17,13 +17,17 @@ use tempfile::TempDir;
 
 struct TestDaemon {
     home: TempDir,
+    _packages: TempDir,
     codex: PathBuf,
     unmanaged: Option<Child>,
 }
 
 impl TestDaemon {
     fn new() -> Result<Self> {
+        // Keep direct Unix socket paths short, but let TMPDIR place large copies.
         let home = tempfile::Builder::new().tempdir_in("/tmp")?;
+        let packages = tempfile::tempdir()?;
+        std::os::unix::fs::symlink(packages.path(), home.path().join("packages"))?;
         let codex = codex_utils_cargo_bin::cargo_bin("codex")?;
         let codex_source = std::fs::canonicalize(&codex)?;
         let target = if cfg!(target_os = "macos") {
@@ -68,6 +72,7 @@ impl TestDaemon {
         std::fs::write(state.join("app-server.stderr.log"), b"")?;
         Ok(Self {
             home,
+            _packages: packages,
             codex,
             unmanaged: None,
         })
@@ -138,6 +143,28 @@ fn wait_for_exit(pid: u32) -> Result<()> {
         ensure!(Instant::now() < deadline, "pid {pid} did not exit: {state}");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[test]
+fn fixture_packages_use_temp_storage_and_short_socket_paths() -> Result<()> {
+    use std::os::unix::net::UnixListener;
+    use std::os::unix::net::UnixStream;
+
+    let daemon = TestDaemon::new()?;
+    let packages = daemon.home.path().join("packages").canonicalize()?;
+    let temp_dir = std::env::temp_dir().canonicalize()?;
+    assert_eq!(packages.parent(), Some(temp_dir.as_path()));
+
+    // Updater sockets bind directly, so a long disk-backed TMPDIR must not
+    // lengthen CODEX_HOME beyond the platform's Unix socket path limit.
+    let socket = daemon
+        .home
+        .path()
+        .join("app-server-daemon/app-server-updater.sock");
+    let listener = UnixListener::bind(&socket)?;
+    let _client = UnixStream::connect(&socket)?;
+    let _accepted = listener.accept()?;
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -490,18 +517,26 @@ enum InitialDaemon {
 }
 
 fn packaged_daemon_launch(action: &str, initial: InitialDaemon) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
     use std::os::unix::fs::PermissionsExt;
     let mut daemon = TestDaemon::new()?;
-    let standalone = daemon.home.path().join("packages/standalone");
+    let standalone = daemon
+        .home
+        .path()
+        .canonicalize()?
+        .join("packages/standalone");
     let package = if action == "start" && initial == InitialDaemon::Missing {
         standalone.join("releases/caller")
     } else {
-        daemon.home.path().join("cli-package")
+        daemon.home.path().join("packages/cli-package")
     };
     for directory in ["bin", "codex-path", "codex-resources"] {
         std::fs::create_dir_all(package.join(directory))?;
     }
     copy_executable(&daemon.codex, &package.join("bin/codex"))?;
+    let source = std::fs::metadata(&daemon.codex)?;
+    let copied = std::fs::metadata(package.join("bin/codex"))?;
+    assert_ne!((source.dev(), source.ino()), (copied.dev(), copied.ino()));
     daemon.codex = package.join("bin/codex");
     for helper in [
         "bin/codex-code-mode-host",
@@ -569,7 +604,6 @@ fn packaged_daemon_launch(action: &str, initial: InitialDaemon) -> Result<()> {
     assert_eq!(
         output["managedCodexPath"],
         initial_root
-            .canonicalize()?
             .join("current/bin/codex")
             .to_str()
             .context("managed path is not UTF-8")?
@@ -664,7 +698,25 @@ fn packaged_daemon_launch(action: &str, initial: InitialDaemon) -> Result<()> {
         assert_eq!(standalone.join("current").canonicalize()?, cli_selection);
     }
     if action == "bootstrap" {
-        assert_eq!(output["autoUpdateEnabled"], false);
+        let manifest: codex_install_context::CodexPackageManifest =
+            serde_json::from_slice(&std::fs::read(package.join("codex-package.json"))?)?;
+        let version = manifest.version;
+        // Initial stable CLI packages follow latest; development packages stay pinned.
+        let follows_latest = version.pre.is_empty()
+            && version.build.is_empty()
+            && (version.major, version.minor, version.patch) != (0, 0, 0);
+        assert_eq!(output["autoUpdateEnabled"], follows_latest);
+        let marker = dedicated.join("auto-update-version");
+        if follows_latest {
+            assert_eq!(
+                std::fs::read_to_string(marker)?,
+                format!("{version}-{target}")
+            );
+            daemon.pid("daemon-updater.pid")?;
+        } else {
+            assert!(!marker.try_exists()?);
+            assert!(!state.join("daemon-updater.pid").try_exists()?);
+        }
     }
     Ok(())
 }

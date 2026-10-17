@@ -380,11 +380,6 @@ fn create_bwrap_flags(
     if options.network_mode.should_unshare_network() {
         args.push("--unshare-net".to_string());
     }
-    // Mount a fresh /proc unless the caller explicitly disables it.
-    if options.mount_proc {
-        args.push("--proc".to_string());
-        args.push("/proc".to_string());
-    }
     if normalized_command_cwd.as_path() != command_cwd {
         // Bubblewrap otherwise inherits the helper's logical cwd, which can be
         // a symlink alias that disappears once the sandbox only mounts
@@ -590,6 +585,11 @@ fn create_filesystem_args(
     if args[0] == "--ro-bind" {
         append_daemon_socket_masks(&mut args, Path::new("/"), &daemon_directories)?;
     }
+    // Fresh procfs is a filesystem mount, not an override of the policy.
+    // Install it before explicit grants and deny masks so those overlays win.
+    if options.mount_proc {
+        args.extend(["--proc".to_string(), "/proc".to_string()]);
+    }
     let mut bwrap_args = BwrapArgs {
         args,
         preserved_files: Vec::new(),
@@ -665,6 +665,13 @@ fn create_filesystem_args(
                     "/dev/shm".to_string(),
                     "/dev/shm".to_string(),
                 ]);
+            }
+            if options.mount_proc && Path::new("/proc").starts_with(mount_root) {
+                // A writable ancestor bind can replace the private procfs.
+                // Restore PID isolation before applying this root's carveouts.
+                bwrap_args
+                    .args
+                    .extend(["--proc".to_string(), "/proc".to_string()]);
             }
             append_daemon_socket_masks(&mut bwrap_args.args, mount_root, &daemon_directories)?;
         }
@@ -1531,6 +1538,49 @@ mod tests {
     #[test]
     fn pid_inheritance_and_legacy_proc_modes_read_only() {
         assert_pid_namespace_args(&PermissionProfile::read_only().file_system_sandbox_policy());
+    }
+
+    #[test]
+    fn fresh_proc_mount_precedes_explicit_read_denials() {
+        for access in [FileSystemAccessMode::Read, FileSystemAccessMode::Write] {
+            for denied_path in ["/proc", "/proc/sys"] {
+                let mut policy =
+                    FileSystemSandboxPolicy::restricted(vec![FileSystemSandboxEntry {
+                        path: FileSystemPath::Special {
+                            value: FileSystemSpecialPath::Root,
+                        },
+                        access,
+                        missing_path_behavior: None,
+                    }]);
+                policy.entries.push(FileSystemSandboxEntry::new(
+                    AbsolutePathBuf::try_from(denied_path)
+                        .expect("absolute proc path")
+                        .into(),
+                    FileSystemAccessMode::Deny,
+                ));
+                let args = create_bwrap_command_args(
+                    vec!["/bin/true".to_string()],
+                    &policy,
+                    Path::new("/"),
+                    Path::new("/"),
+                    BwrapOptions::default(),
+                )
+                .expect("create bwrap args")
+                .args;
+                let mount = args
+                    .windows(2)
+                    .rposition(|args| args == ["--proc", "/proc"])
+                    .expect("fresh proc mount");
+                let mask = args
+                    .windows(2)
+                    .rposition(|args| args == ["--tmpfs", denied_path])
+                    .expect("explicit proc deny mask");
+                assert!(
+                    mount < mask,
+                    "fresh proc mount must not replace {denied_path} denial"
+                );
+            }
+        }
     }
 
     #[test]

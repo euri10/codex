@@ -1092,6 +1092,51 @@ async fn sandbox_rejects_symlinked_synthetic_mount_registry() {
 }
 
 #[tokio::test]
+async fn bwrap_preserves_explicit_proc_denials() {
+    if should_skip_bwrap_tests().await {
+        eprintln!("skipping bwrap test: bwrap sandbox prerequisites are unavailable");
+        return;
+    }
+    let tmpdir = tempfile::tempdir().expect("tempdir");
+    let cwd = AbsolutePathBuf::try_from(tmpdir.path()).expect("absolute cwd");
+    for (denied_path, script) in [
+        (
+            "/proc",
+            "if /bin/cat /proc/self/cmdline >/dev/null 2>&1 || /bin/ls /dev/fd >/dev/null 2>&1; then exit 47; fi",
+        ),
+        (
+            "/proc/sys",
+            "/bin/cat /proc/self/cmdline >/dev/null || exit 48; if /bin/cat /proc/sys/kernel/ostype >/dev/null 2>&1; then exit 47; fi",
+        ),
+    ] {
+        let mut policy = FileSystemSandboxPolicy::read_only();
+        policy.entries.push(FileSystemSandboxEntry::new(
+            AbsolutePathBuf::try_from(denied_path)
+                .expect("absolute proc path")
+                .into(),
+            FileSystemAccessMode::Deny,
+        ));
+        let profile =
+            PermissionProfile::from_runtime_permissions(&policy, NetworkSandboxPolicy::Restricted);
+        let output = run_cmd_result_with_permission_profile_for_cwd(
+            &["/bin/sh", "-c", script],
+            cwd.clone(),
+            profile,
+            create_env_from_core_vars(),
+            LONG_TIMEOUT_MS,
+            /*use_legacy_landlock*/ false,
+        )
+        .await
+        .expect("sandboxed command should execute");
+        assert_eq!(
+            output.exit_code, 0,
+            "{denied_path}: stdout={} stderr={}",
+            output.stdout.text, output.stderr.text
+        );
+    }
+}
+
+#[tokio::test]
 async fn sandbox_keeps_parent_repo_discovery_while_blocking_child_metadata() {
     if should_skip_bwrap_tests().await {
         eprintln!("skipping bwrap test: bwrap sandbox prerequisites are unavailable");
@@ -1115,12 +1160,13 @@ async fn sandbox_keeps_parent_repo_discovery_while_blocking_child_metadata() {
     let repo = tmpdir.path().join("repo");
     let subdir = repo.join("sub");
     let real_tmp = tmpdir.path().join("real-tmp");
-    let redirected_tmp = tmpdir.path().join("redirected-tmp");
-    let tmp_alias = tmpdir.path().join("tmp-alias");
+    // The forged registry and symlink swap are attacker writes inside the workspace.
+    let redirected_tmp = subdir.join("redirected-tmp");
+    let tmp_alias = subdir.join("tmp-alias");
+    std::fs::create_dir_all(&subdir).expect("create nested workspace");
     std::fs::create_dir(&real_tmp).expect("create real temp directory");
     std::fs::create_dir(&redirected_tmp).expect("create redirected temp directory");
     std::os::unix::fs::symlink(&real_tmp, &tmp_alias).expect("create temp directory alias");
-    std::fs::create_dir_all(&subdir).expect("create nested workspace");
     assert!(
         std::process::Command::new("git")
             .arg("init")

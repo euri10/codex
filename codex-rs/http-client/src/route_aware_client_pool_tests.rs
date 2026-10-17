@@ -176,6 +176,15 @@ async fn direct_and_routed_clients_build_equivalent_requests() {
 
 #[tokio::test]
 async fn request_failures_classify_real_untrusted_certificate_handshakes() {
+    assert_untrusted_certificate_handshake_classification(/*use_rustls*/ true).await;
+}
+
+#[tokio::test]
+async fn request_failures_classify_real_native_tls_untrusted_certificate_handshakes() {
+    assert_untrusted_certificate_handshake_classification(/*use_rustls*/ false).await;
+}
+
+async fn assert_untrusted_certificate_handshake_classification(use_rustls: bool) {
     codex_utils_rustls_provider::ensure_rustls_crypto_provider();
     let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
         .expect("self-signed certificate should generate");
@@ -205,6 +214,22 @@ async fn request_failures_classify_real_untrusted_certificate_handshakes() {
         HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
         ClientRouteClass::Api,
     );
+    let builder = reqwest::Client::builder().no_proxy();
+    let client = if use_rustls {
+        builder.use_rustls_tls()
+    } else {
+        builder
+    }
+    .build()
+    .expect("TLS client should build");
+    pool.clients.lock().expect("client cache lock").insert(
+        OutboundProxyRoute::Direct,
+        TransportClient::new(
+            client,
+            crate::client::RequestLogging::Disabled,
+            HeaderMap::new(),
+        ),
+    );
 
     let mut request = reqwest::Request::new(
         Method::GET,
@@ -222,6 +247,23 @@ async fn request_failures_classify_real_untrusted_certificate_handshakes() {
         error.failure_class(),
         Some(RouteFailureClass::TlsError),
         "unexpected certificate error: {error:?}"
+    );
+}
+
+#[test]
+fn request_failures_classify_tls_errors_inside_nested_io_errors() {
+    let tls_error = RouteAwareRequestError::Route(RouteAwareClientPoolError::Resolve(
+        io::Error::other(io::Error::other(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::UnknownIssuer,
+        ))),
+    ));
+    let text_only_error = RouteAwareRequestError::Route(RouteAwareClientPoolError::Resolve(
+        io::Error::other("invalid peer certificate: UnknownIssuer"),
+    ));
+    assert_eq!(tls_error.failure_class(), Some(RouteFailureClass::TlsError));
+    assert_eq!(
+        text_only_error.failure_class(),
+        Some(RouteFailureClass::ProxyResolutionUnavailable)
     );
 }
 

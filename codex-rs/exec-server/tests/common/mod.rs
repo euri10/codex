@@ -165,6 +165,18 @@ fn maybe_run_exec_server_from_test_binary(guard: Option<&TestBinaryDispatchGuard
     if command != "exec-server" {
         return;
     }
+    #[cfg(unix)]
+    {
+        // SAFETY: this ctor launches the executor before Rust's normal main
+        // initialization. Match main's SIGPIPE disposition before any threads.
+        if unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) } == libc::SIG_ERR {
+            eprintln!(
+                "failed to ignore SIGPIPE: {}",
+                std::io::Error::last_os_error()
+            );
+            std::process::exit(1);
+        }
+    }
     // Enable requested child diagnostics so integration tests can observe background failures.
     if env::var_os("RUST_LOG").is_some()
         && let Err(error) = tracing_subscriber::fmt()
