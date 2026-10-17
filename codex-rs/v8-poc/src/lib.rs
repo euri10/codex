@@ -13,6 +13,9 @@ pub fn embedded_v8_version() -> &'static str {
 }
 
 /// Returns whether the linked V8 library was built with the in-process sandbox.
+///
+/// The `sandbox` feature requires this to be true. It may also be true without
+/// that feature when another workspace crate enables V8's sandbox.
 #[must_use]
 pub fn linked_v8_has_sandbox() -> bool {
     unsafe extern "C" {
@@ -65,8 +68,14 @@ mod tests {
     }
 
     #[test]
-    fn sandbox_feature_matches_linked_v8() {
-        assert_eq!(super::linked_v8_has_sandbox(), cfg!(feature = "sandbox"));
+    fn sandbox_feature_requires_linked_v8_sandbox() {
+        let has_sandbox = super::linked_v8_has_sandbox();
+        if cfg!(feature = "sandbox") {
+            assert!(
+                has_sandbox,
+                "the sandbox feature requires sandbox-enabled native V8"
+            );
+        }
     }
 
     #[test]
