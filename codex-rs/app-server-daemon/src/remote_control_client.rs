@@ -350,6 +350,8 @@ impl From<RemoteControlStatusChangedNotification> for RemoteControlReadyStatus {
 
 #[cfg(all(test, unix))]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use anyhow::Result;
     use codex_app_server_protocol::JSONRPCError;
     use codex_app_server_protocol::JSONRPCErrorError;
@@ -365,6 +367,35 @@ mod tests {
     const TEST_INSTALLATION_ID: &str = "11111111-1111-4111-8111-111111111111";
     const TEST_SERVER_NAME: &str = "owen-mbp";
     const TEST_CODEX_HOME: &str = "/tmp/codex-home";
+
+    fn socket_dir() -> std::io::Result<TempDir> {
+        // TMPDIR alone can exceed the Unix socket path limit.
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(/*mode*/ 0o700))
+            .tempdir_in("/tmp")
+    }
+
+    #[test]
+    fn pairing_works_with_long_tmpdir() -> Result<()> {
+        // Exercise the real protocol without changing TMPDIR for parallel tests.
+        let storage = TempDir::new()?;
+        let long_tmp = storage.path().join("long-tmpdir-".repeat(12));
+        std::fs::create_dir(&long_tmp)?;
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .env("TMPDIR", long_tmp)
+            .args([
+                "--exact",
+                "remote_control_client::tests::start_pairing_requests_manual_code",
+            ])
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn enable_remote_control_uses_connected_enable_response_without_later_notification()
@@ -505,7 +536,7 @@ mod tests {
 
     #[tokio::test]
     async fn disable_remote_control_retries_without_params_for_older_servers() -> Result<()> {
-        let dir = TempDir::new()?;
+        let dir = socket_dir()?;
         let socket_path = dir.path().join("app-server.sock");
         let listener = UnixListener::bind(&socket_path).await?;
         let server_task = tokio::spawn(async move {
@@ -571,7 +602,7 @@ mod tests {
 
     #[tokio::test]
     async fn start_pairing_requests_manual_code() -> Result<()> {
-        let dir = TempDir::new()?;
+        let dir = socket_dir()?;
         let socket_path = dir.path().join("app-server.sock");
         let listener = UnixListener::bind(&socket_path).await?;
         let server_task = tokio::spawn(async move {
@@ -627,7 +658,7 @@ mod tests {
     async fn run_enable_remote_control_scenario(
         scenario: EnableScenario,
     ) -> Result<RemoteControlReadyStatus> {
-        let dir = TempDir::new()?;
+        let dir = socket_dir()?;
         let socket_path = dir.path().join("app-server.sock");
         let listener = UnixListener::bind(&socket_path).await?;
         let ready_timeout = scenario.ready_timeout;
